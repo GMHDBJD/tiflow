@@ -32,6 +32,7 @@ import (
 	tidbconfig "github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
+	dmlog "github.com/pingcap/tiflow/dm/pkg/log"
 	"github.com/pingcap/tiflow/sync_diff_inspector/checkpoints"
 	"github.com/pingcap/tiflow/sync_diff_inspector/chunk"
 	"github.com/pingcap/tiflow/sync_diff_inspector/config"
@@ -108,6 +109,9 @@ type Diff struct {
 	cp         *checkpoints.Checkpoint
 	startRange *splitter.RangeInfo
 	report     *report.Report
+
+	checksumCheckpoint   *checkpoints.ChecksumState
+	checksumCheckpointMu sync.Mutex
 }
 
 // NewDiff returns a Diff instance.
@@ -135,7 +139,7 @@ func (df *Diff) PrintSummary(ctx context.Context) bool {
 	df.report.CalculateTotalSize(ctx, df.downstream.GetDB())
 	err := df.report.CommitSummary()
 	if err != nil {
-		log.Fatal("failed to commit report", zap.Error(err))
+		log.Fatal("failed to commit report", utils.ZapDiagnosticError(err))
 	}
 	df.report.Print(os.Stdout)
 	return df.report.Result == report.Pass
@@ -156,7 +160,7 @@ func (df *Diff) Close() {
 	})
 
 	if err := os.Remove(filepath.Join(df.CheckpointDir, checkpointFile)); err != nil && !os.IsNotExist(err) {
-		log.Fatal("fail to remove the checkpoint file", zap.String("error", err.Error()))
+		log.Fatal("fail to remove the checkpoint file", utils.ZapDiagnosticError(err))
 	}
 }
 
@@ -186,6 +190,9 @@ func (df *Diff) init(ctx context.Context, cfg *config.Config) (err error) {
 
 func (df *Diff) initCheckpoint() error {
 	df.cp.Init()
+	if df.shouldUseGlobalChecksum() {
+		return df.initChecksumCheckpoint()
+	}
 
 	finishTableNums := 0
 	path := filepath.Join(df.CheckpointDir, checkpointFile)
@@ -195,14 +202,15 @@ func (df *Diff) initCheckpoint() error {
 			return errors.Annotate(err, "the checkpoint load process failed")
 		}
 
-		// this need not be synchronized, because at the moment, the is only one thread access the section
-		log.Info("load checkpoint",
-			zap.Any("chunk index", node.GetID()),
-			zap.Reflect("chunk", node),
-			zap.String("state", node.GetState()))
-		df.cp.InitCurrentSavedID(node)
-
-		if node != nil {
+		if node == nil {
+			log.Warn("checkpoint file exists but contains no chunk info, starting from beginning")
+		} else {
+			// this need not be synchronized, because at the moment, the is only one thread access the section
+			log.Info("load checkpoint",
+				zap.Any("chunk index", node.GetID()),
+				dmlog.ZapRedact(zap.Reflect("chunk", node)),
+				zap.String("state", node.GetState()))
+			df.cp.InitCurrentSavedID(node)
 			// remove the sql file that ID bigger than node.
 			// cause we will generate these sql again.
 			err = df.removeSQLFiles(node.GetID())
@@ -275,6 +283,13 @@ func getConfigsForReport(cfg *config.Config) ([][]byte, []byte, error) {
 
 // Equal tests whether two database have same data and schema.
 func (df *Diff) Equal(ctx context.Context) error {
+	if df.shouldUseGlobalChecksum() {
+		return df.equalByGlobalChecksum(ctx)
+	}
+	return df.equalByChunkChecksum(ctx)
+}
+
+func (df *Diff) equalByChunkChecksum(ctx context.Context) error {
 	chunksIter, err := df.generateChunksIterator(ctx)
 	if err != nil {
 		return errors.Trace(err)
@@ -307,7 +322,7 @@ func (df *Diff) Equal(ctx context.Context) error {
 			// finish read the tables
 			break
 		}
-		log.Info("global consume chunk info", zap.Any("chunk index", c.ChunkRange.Index), zap.Any("chunk bound", c.ChunkRange.Bounds))
+		log.Info("global consume chunk info", zap.Any("chunk index", c.ChunkRange.Index), dmlog.ZapRedact(zap.Reflect("chunk bound", c.ChunkRange.Bounds)))
 		pool.Apply(func() {
 			isEqual := df.consume(ctx, c)
 			if !isEqual {
@@ -468,12 +483,12 @@ func (df *Diff) consume(ctx context.Context, rangeInfo *splitter.RangeInfo) bool
 			log.Debug("count greater than threshold, start do bingenerate", zap.Any("chunk id", rangeInfo.ChunkRange.Index), zap.Int64("upstream chunk size", upCount))
 			info, err = df.BinGenerate(ctx, df.workSource, rangeInfo, upCount)
 			if err != nil {
-				log.Error("fail to do binary search.", zap.Error(err))
+				log.Error("fail to do binary search.", dmlog.ZapRedact(zap.Error(err)))
 				df.report.SetTableMeetError(schema, table, err)
 				// reuse rangeInfo to compare data
 				info = rangeInfo
 			} else {
-				log.Debug("bin generate finished", zap.Reflect("chunk", info.ChunkRange), zap.Any("chunk id", info.ChunkRange.Index))
+				log.Debug("bin generate finished", dmlog.ZapRedact(zap.Reflect("chunk", info.ChunkRange)), zap.Any("chunk id", info.ChunkRange.Index))
 			}
 		}
 		isDataEqual, err := df.compareRows(ctx, info, dml)
@@ -552,14 +567,14 @@ func (df *Diff) binSearch(ctx context.Context, targetSource source.Source, table
 		// the midValues may be empty when downstream has much less rows in this chunk.
 		return tableRange, nil
 	}
-	log.Debug("mid values", zap.Reflect("mid values", midValues), zap.Reflect("indices", indexColumns), zap.Reflect("bounds", tableRange.ChunkRange.Bounds))
-	log.Debug("table ranges", zap.Reflect("original range", tableRange))
+	log.Debug("mid values", dmlog.ZapRedact(zap.Reflect("mid values", midValues)), dmlog.ZapRedact(zap.Reflect("indices", indexColumns)), dmlog.ZapRedact(zap.Reflect("bounds", tableRange.ChunkRange.Bounds)))
+	log.Debug("table ranges", dmlog.ZapRedact(zap.Reflect("original range", tableRange)))
 	for i := range indexColumns {
-		log.Debug("update tableRange", zap.String("field", indexColumns[i].Name.O), zap.String("value", midValues[indexColumns[i].Name.O]))
+		log.Debug("update tableRange", zap.String("field", indexColumns[i].Name.O), dmlog.ZapRedact(zap.String("value", midValues[indexColumns[i].Name.O])))
 		tableRange1.Update(indexColumns[i].Name.O, "", midValues[indexColumns[i].Name.O], false, true, tableDiff.Collation, tableDiff.Range)
 		tableRange2.Update(indexColumns[i].Name.O, midValues[indexColumns[i].Name.O], "", true, false, tableDiff.Collation, tableDiff.Range)
 	}
-	log.Debug("table ranges", zap.Reflect("tableRange 1", tableRange1), zap.Reflect("tableRange 2", tableRange2))
+	log.Debug("table ranges", dmlog.ZapRedact(zap.Reflect("tableRange 1", tableRange1)), dmlog.ZapRedact(zap.Reflect("tableRange 2", tableRange2)))
 	isEqual1, count1, _, err = df.compareChecksumAndGetCount(ctx, tableRange1)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -636,6 +651,8 @@ func (df *Diff) compareChecksumAndGetCount(ctx context.Context, tableRange *spli
 }
 
 func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, dml *ChunkDML) (bool, error) {
+	collation := df.upstream.GetTables()[rangeInfo.GetTableIndex()].Collation
+
 	rowsAdd, rowsDelete := 0, 0
 	upstreamRowsIterator, err := df.upstream.GetRowsIterator(ctx, rangeInfo)
 	if err != nil {
@@ -677,7 +694,7 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 					sql := df.downstream.GenerateFixSQL(
 						source.Delete, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
 					)
-					log.Debug("[delete]", zap.String("sql", sql))
+					log.Debug("[delete]", dmlog.ZapRedact(zap.String("sql", sql)))
 
 					dml.sqls = append(dml.sqls, sql)
 				}
@@ -697,7 +714,7 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 				rowsAdd++
 				if df.exportFixSQL {
 					sql := df.downstream.GenerateFixSQL(source.Insert, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex())
-					log.Debug("[insert]", zap.String("sql", sql))
+					log.Debug("[insert]", dmlog.ZapRedact(zap.String("sql", sql)))
 
 					dml.sqls = append(dml.sqls, sql)
 				}
@@ -711,7 +728,7 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 			break
 		}
 
-		eq, cmp, err := utils.CompareData(lastUpstreamData, lastDownstreamData, orderKeyCols, tableInfo.Columns)
+		eq, cmp, err := utils.CompareData(lastUpstreamData, lastDownstreamData, orderKeyCols, tableInfo.Columns, collation)
 		if err != nil {
 			return false, errors.Trace(err)
 		}
@@ -732,7 +749,7 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 				sql = df.downstream.GenerateFixSQL(
 					source.Delete, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
 				)
-				log.Debug("[delete]", zap.String("sql", sql))
+				log.Debug("[delete]", dmlog.ZapRedact(zap.String("sql", sql)))
 			}
 			lastDownstreamData = nil
 		case -1:
@@ -742,7 +759,7 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 				sql = df.downstream.GenerateFixSQL(
 					source.Insert, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
 				)
-				log.Debug("[insert]", zap.String("sql", sql))
+				log.Debug("[insert]", dmlog.ZapRedact(zap.String("sql", sql)))
 			}
 			lastUpstreamData = nil
 		case 0:
@@ -753,7 +770,7 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 				sql = df.downstream.GenerateFixSQL(
 					source.Replace, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
 				)
-				log.Debug("[update]", zap.String("sql", sql))
+				log.Debug("[update]", dmlog.ZapRedact(zap.String("sql", sql)))
 			}
 			lastUpstreamData = nil
 			lastDownstreamData = nil
@@ -773,6 +790,19 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 	return equal, nil
 }
 
+// sqlComment formats untrusted text as SQL line comments. Every physical line
+// must be prefixed, including lines introduced by carriage returns in row values.
+func sqlComment(text string) string {
+	text = strings.ReplaceAll(text, "\r", "\n")
+	return "-- " + strings.ReplaceAll(text, "\n", "\n-- ") + "\n"
+}
+
+// fileNameEscaper escapes "/" and "\" so database identifiers cannot introduce
+// directory components. Combined with the fixed chunk suffix, the generated
+// filename is a single path component and cannot be "." or "..".
+// It also escapes "%" to avoid collisions with literal escape sequences.
+var fileNameEscaper = strings.NewReplacer("%", "%25", "/", "%2F", "\\", "%5C")
+
 // WriteSQLs write sqls to file
 func (df *Diff) writeSQLs(ctx context.Context) {
 	log.Info("start writeSQLs goroutine")
@@ -791,26 +821,28 @@ func (df *Diff) writeSQLs(ctx context.Context) {
 			}
 			if len(dml.sqls) > 0 {
 				tableDiff := df.downstream.GetTables()[dml.node.GetTableIndex()]
-				fileName := fmt.Sprintf("%s:%s:%s.sql", tableDiff.Schema, tableDiff.Table, utils.GetSQLFileName(dml.node.GetID()))
+				fileName := fmt.Sprintf("%s:%s:%s.sql", fileNameEscaper.Replace(tableDiff.Schema),
+					fileNameEscaper.Replace(tableDiff.Table), utils.GetSQLFileName(dml.node.GetID()))
 				fixSQLPath := filepath.Join(df.FixSQLDir, fileName)
 				if fileExists(fixSQLPath) {
 					// unreachable
-					log.Fatal("write sql failed: repeat sql happen", zap.Strings("sql", dml.sqls))
+					log.Fatal("write sql failed: repeat sql happen", dmlog.ZapRedact(zap.Strings("sql", dml.sqls)))
 				}
 				fixSQLFile, err := os.Create(fixSQLPath)
 				if err != nil {
-					log.Fatal("write sql failed: cannot create file", zap.Strings("sql", dml.sqls), zap.Error(err))
+					log.Fatal("write sql failed: cannot create file", dmlog.ZapRedact(zap.Strings("sql", dml.sqls)), utils.ZapDiagnosticError(err))
 				}
 				// write chunk meta
 				chunkRange := dml.node.ChunkRange
-				fixSQLFile.WriteString(fmt.Sprintf("-- table: %s.%s\n-- %s\n", tableDiff.Schema, tableDiff.Table, chunkRange.ToMeta()))
+				fixSQLFile.WriteString(sqlComment(fmt.Sprintf("table: %s.%s", tableDiff.Schema, tableDiff.Table)))
+				fixSQLFile.WriteString(sqlComment(chunkRange.ToMeta()))
 				if tableDiff.NeedUnifiedTimeZone {
 					fixSQLFile.WriteString(fmt.Sprintf("set @@session.time_zone = \"%s\";\n", config.UnifiedTimeZone))
 				}
 				for _, sql := range dml.sqls {
 					_, err = fixSQLFile.WriteString(fmt.Sprintf("%s\n", sql))
 					if err != nil {
-						log.Fatal("write sql failed", zap.String("sql", sql), zap.Error(err))
+						log.Fatal("write sql failed", dmlog.ZapRedact(zap.String("sql", sql)), utils.ZapDiagnosticError(err))
 					}
 				}
 				fixSQLFile.Close()

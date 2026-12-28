@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/golang/protobuf/proto"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tiflow/dm/common"
@@ -92,12 +93,19 @@ type Server struct {
 	worker *SourceWorker
 	// relay status will never be put in server.sourceStatus
 	sourceStatus pb.SourceStatus
+
+	retryLogger *zap.Logger
 }
 
 // NewServer creates a new Server.
 func NewServer(cfg *Config) *Server {
+	retryLogger := log.With(
+		zap.String("component", "worker server"),
+		zap.String("worker", cfg.Name),
+	)
 	s := Server{
-		cfg: cfg,
+		cfg:         cfg,
+		retryLogger: log.NewRetrySampleLogger(retryLogger),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.closed.Store(true) // not start yet
@@ -323,7 +331,7 @@ func (s *Server) observeRelayConfig(ctx context.Context, rev int64) error {
 				case <-time.After(500 * time.Millisecond):
 					relaySource, rev1, err1 := ha.GetRelayConfig(s.etcdClient, s.cfg.Name)
 					if err1 != nil {
-						log.L().Error("get relay config from etcd failed, will retry later", zap.Error(err1), zap.Int("retryNum", retryNum))
+						s.retryLogger.Error("get relay config from etcd failed, will retry later", zap.Error(err1), zap.Int("retryNum", retryNum))
 						retryNum++
 						if retryNum > retryGetRelayConfig && etcdutil.IsLimitedRetryableError(err1) {
 							return err1
@@ -416,7 +424,7 @@ func (s *Server) observeSourceBound(ctx context.Context, rev int64) error {
 				case <-time.After(500 * time.Millisecond):
 					bound, cfg, rev1, err1 := ha.GetSourceBoundConfig(s.etcdClient, s.cfg.Name)
 					if err1 != nil {
-						log.L().Error("get source bound from etcd failed, will retry later", zap.Error(err1), zap.Int("retryNum", retryNum))
+						s.retryLogger.Error("get source bound from etcd failed, will retry later", zap.Error(err1), zap.Int("retryNum", retryNum))
 						retryNum++
 						if retryNum > retryGetSourceBoundConfig && etcdutil.IsLimitedRetryableError(err1) {
 							return err1
@@ -486,7 +494,7 @@ func (s *Server) doClose() {
 
 	// stop worker and wait for return(we already lock the whole Sever, so no need use lock to get source worker)
 	if w := s.getSourceWorker(true); w != nil {
-		w.Stop(true)
+		w.StopForFailover(true)
 	}
 
 	// close listener at last, so we can get status from it if worker failed to close in previous step
@@ -585,7 +593,7 @@ func (s *Server) stopSourceWorker(sourceID string, needLock, graceful bool) erro
 	s.UpdateKeepAliveTTL(s.cfg.KeepAliveTTL)
 	s.setWorker(nil, false)
 	s.setSourceStatus("", nil, false)
-	w.Stop(graceful)
+	w.StopForFailover(graceful)
 	return nil
 }
 
@@ -812,6 +820,16 @@ func (s *Server) QueryStatus(ctx context.Context, req *pb.QueryStatusRequest) (*
 	var err error
 	resp.SubTaskStatus, sourceStatus.RelayStatus, err = w.QueryStatus(ctx, req.Name)
 
+	if sourceErr := w.getSourceStatusErr(); sourceErr != nil {
+		if resp.SourceStatus.Result == nil {
+			resp.SourceStatus.Result = &pb.ProcessResult{}
+		} else {
+			// Do not append the current error to the saved source result.
+			resp.SourceStatus.Result = proto.Clone(resp.SourceStatus.Result).(*pb.ProcessResult)
+		}
+		resp.SourceStatus.Result.Errors = append(resp.SourceStatus.Result.Errors, sourceErr)
+	}
+
 	if err != nil {
 		resp.Msg = fmt.Sprintf("error when get master status: %v", err)
 	} else if len(resp.SubTaskStatus) == 0 {
@@ -991,7 +1009,7 @@ func (s *Server) GetWorkerCfg(ctx context.Context, req *pb.GetWorkerCfgRequest) 
 
 // CheckSubtasksCanUpdate check if input subtask cfg can be updated.
 func (s *Server) CheckSubtasksCanUpdate(ctx context.Context, req *pb.CheckSubtasksCanUpdateRequest) (*pb.CheckSubtasksCanUpdateResponse, error) {
-	log.L().Info("", zap.String("request", "CheckSubtasksCanUpdate"), zap.Stringer("payload", req))
+	log.L().Info("", zap.String("request", "CheckSubtasksCanUpdate"))
 	resp := &pb.CheckSubtasksCanUpdateResponse{}
 	defer func() {
 		log.L().Info("", zap.String("request", "CheckSubtasksCanUpdate"), zap.Stringer("resp", resp))
@@ -1009,6 +1027,7 @@ func (s *Server) CheckSubtasksCanUpdate(ctx context.Context, req *pb.CheckSubtas
 		// nolint:nilerr
 		return resp, nil
 	}
+	log.L().Info("check whether subtask config can be updated", zap.Stringer("config", cfg.Redacted()))
 	if err := w.CheckCfgCanUpdated(cfg); err != nil {
 		resp.Msg = err.Error()
 		// nolint:nilerr

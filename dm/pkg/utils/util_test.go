@@ -23,8 +23,22 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	gmysql "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tiflow/dm/pkg/cancelcause"
 	"github.com/stretchr/testify/require"
 )
+
+func TestProxyFieldsHideCredentials(t *testing.T) {
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("HTTP_PROXY", "user:private-password@proxy.invalid:8080")
+	t.Setenv("HTTPS_PROXY", "https://user:private-password@proxy.invalid:8080")
+	fields := proxyFields()
+	require.Len(t, fields, 2)
+	for _, field := range fields {
+		require.NotContains(t, field.String, "private-password")
+	}
+}
 
 func TestDecodeBinlogPosition(t *testing.T) {
 	t.Parallel()
@@ -168,6 +182,7 @@ func TestWrapSchemesForInitialCluster(t *testing.T) {
 func TestIsContextCanceledError(t *testing.T) {
 	t.Parallel()
 	require.True(t, IsContextCanceledError(context.Canceled))
+	require.True(t, IsContextCanceledError(cancelcause.WorkerFailoverCause()))
 	require.False(t, IsContextCanceledError(context.DeadlineExceeded))
 	require.False(t, IsContextCanceledError(errors.New("another error")))
 }

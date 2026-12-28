@@ -8,6 +8,17 @@ WORK_DIR=$TEST_DIR/$TEST_NAME
 API_VERSION="v1alpha1"
 ILLEGAL_CHAR_NAME='t-Ë!s`t'
 
+function check_expression_index_case_enabled() {
+	run_sql_source1 "select count(*) as expression_index_table_count from information_schema.tables where table_schema = 'all_mode' and table_name = 't_expr_unique_inline';"
+	if grep -Fq "expression_index_table_count: 0" "$TEST_DIR/sql_res.$TEST_NAME.txt"; then
+		echo "unique functional index case is skipped because upstream does not support /*!80013 */ syntax"
+		return
+	fi
+
+	run_sql_source1 "select count(*) as expression_index_count from information_schema.statistics where table_schema = 'all_mode' and table_name in ('t_expr_unique', 't_expr_unique_inline') and index_name = 'uk_lower_name';"
+	check_contains "expression_index_count: 2"
+}
+
 function test_session_config() {
 	echo "[$(date)] <<<<<< start test_session_config >>>>>>"
 	run_sql_file $cur/data/db1.prepare.sql $MYSQL_HOST1 $MYSQL_PORT1 $MYSQL_PASSWORD1
@@ -119,7 +130,9 @@ function test_query_timeout() {
 		"query-status $ILLEGAL_CHAR_NAME" \
 		"context deadline exceeded" 2
 	duration=$(($(date +%s) - $start_time))
-	if [[ $duration -gt 10 ]]; then
+	# Each query-status waits up to rpc-timeout (3s), and run_dm_ctl_with_retry
+	# may need 2+ attempts (2s interval). On loaded CI nodes 10s is too tight.
+	if [[ $duration -gt 30 ]]; then
 		echo "query-status takes too much time $duration"
 		exit 1
 	fi
@@ -332,6 +345,12 @@ function test_json_expression() {
 
 	check_sync_diff $WORK_DIR $cur/conf/diff_config.toml
 
+	# sync-diff treats 2500 and 2500.0 as equal, so check the JSON types explicitly
+	run_sql_tidb "select count(*) from all_mode.t_json_double where json_type(doc->'$.amount') = 'DOUBLE' and json_type(doc->'$.pct') = 'DOUBLE' and json_type(doc->'$.qty') = 'INTEGER';"
+	check_contains "count(*): 2"
+	run_sql_tidb "select count(*) from all_mode.t_json_double where id = 2 and json_type(doc->'$.zero') = 'DOUBLE' and json_type(doc->'$.rate') = 'DOUBLE' and json_type(doc->'$.arr[0]') = 'DOUBLE' and json_type(doc->'$.arr[2]') = 'INTEGER';"
+	check_contains "count(*): 1"
+
 	cleanup_process
 	cleanup_data all_mode
 	echo "[$(date)] <<<<<< finish test_json_expression >>>>>>"
@@ -473,9 +492,8 @@ function run() {
 	check_http_alive 127.0.0.1:$MASTER_PORT/apis/${API_VERSION}/status/$ILLEGAL_CHAR_NAME '"stage": "Running"' 10
 	sleep 2 # still wait for subtask running on other dm-workers
 
-	# kill tidb
-	pkill -hup tidb-server 2>/dev/null || true
-	wait_process_exit tidb-server
+	# kill downstream TiDB (on next-gen, preserve SYSTEM TiDB)
+	cleanup_tidb_server
 
 	# dm-worker execute sql failed, and will try auto resume task
 	run_sql_file $cur/data/db2.increment0.sql $MYSQL_HOST2 $MYSQL_PORT2 $MYSQL_PASSWORD2
@@ -501,6 +519,7 @@ function run() {
 		"\"result\": true" 2
 	# we used failpoint to imitate an upstream switching, which purged whole relay dir
 	run_sql_file $cur/data/db1.increment.sql $MYSQL_HOST1 $MYSQL_PORT1 $MYSQL_PASSWORD1
+	check_expression_index_case_enabled
 	run_sql_file $cur/data/db2.increment.sql $MYSQL_HOST2 $MYSQL_PORT2 $MYSQL_PASSWORD2
 	run_dm_ctl $WORK_DIR "127.0.0.1:$MASTER_PORT" \
 		"resume-relay -s mysql-replica-01" \

@@ -174,32 +174,6 @@ func TestShouldDisableForeignKeyChecksForJob(t *testing.T) {
 	require.False(t, worker.shouldDisableForeignKeyChecksForJob(insertJob))
 }
 
-func TestIsForeignKeyChecksEnabled(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name     string
-		session  map[string]string
-		expected bool
-	}{
-		{name: "nil session", session: nil, expected: false},
-		{name: "disabled", session: map[string]string{"foreign_key_checks": "0"}, expected: false},
-		{name: "enabled numeric", session: map[string]string{"foreign_key_checks": "1"}, expected: true},
-		{name: "enabled literal", session: map[string]string{"FOREIGN_KEY_CHECKS": "ON"}, expected: true},
-		{name: "enabled quoted", session: map[string]string{"foreign_key_checks": "'1'"}, expected: true},
-		{name: "other value", session: map[string]string{"foreign_key_checks": "off"}, expected: false},
-		{name: "unrelated", session: map[string]string{"sql_mode": ""}, expected: false},
-	}
-
-	for _, c := range cases {
-		c := c
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, c.expected, isForeignKeyChecksEnabled(c.session))
-		})
-	}
-}
-
 func TestShouldDisableForeignKeyChecks(t *testing.T) {
 	t.Parallel()
 
@@ -226,6 +200,67 @@ func TestShouldDisableForeignKeyChecks(t *testing.T) {
 	worker.foreignKeyChecksEnabled = false
 	anotherJob := newDMLJob(insertChange, ecWithSafeMode)
 	require.False(t, worker.shouldDisableForeignKeyChecksForJob(anotherJob))
+}
+
+func TestValidateSafeModeForeignKeyUpdate(t *testing.T) {
+	t.Parallel()
+
+	worker := &DMLWorker{foreignKeyChecksEnabled: true}
+	source := &cdcmodel.TableName{Schema: "db", Table: "tb"}
+	target := &cdcmodel.TableName{Schema: "target", Table: "tb"}
+
+	// payload is UK, v is non-key
+	tableInfo := mockTableInfo(t,
+		"create table db.tb(id int primary key, payload varchar(10) unique, v varchar(10))",
+	)
+
+	// PK change
+	pkUpdate := sqlmodel.NewRowChange(
+		source, target,
+		[]interface{}{1, "a", "x"},
+		[]interface{}{2, "a", "x"},
+		tableInfo, nil, nil,
+	)
+
+	// UK change
+	ukUpdate := sqlmodel.NewRowChange(
+		source, target,
+		[]interface{}{1, "a", "x"},
+		[]interface{}{1, "b", "x"},
+		tableInfo, nil, nil,
+	)
+
+	// Non-key change
+	nonKeyUpdate := sqlmodel.NewRowChange(
+		source, target,
+		[]interface{}{1, "a", "x"},
+		[]interface{}{1, "a", "y"},
+		tableInfo, nil, nil,
+	)
+
+	t.Run("safe-mode pk update should error", func(t *testing.T) {
+		j := newDMLJob(pkUpdate, ecWithSafeMode)
+		err := worker.validateSafeModeForeignKeyUpdate([]*job{j})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "PK/UK changes")
+	})
+
+	t.Run("safe-mode uk update should error", func(t *testing.T) {
+		j := newDMLJob(ukUpdate, ecWithSafeMode)
+		err := worker.validateSafeModeForeignKeyUpdate([]*job{j})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "PK/UK changes")
+	})
+
+	t.Run("safe-mode non-key update should pass", func(t *testing.T) {
+		j := newDMLJob(nonKeyUpdate, ecWithSafeMode)
+		require.NoError(t, worker.validateSafeModeForeignKeyUpdate([]*job{j}))
+	})
+
+	t.Run("non-safe-mode pk update should pass", func(t *testing.T) {
+		j := newDMLJob(pkUpdate, ec)
+		require.NoError(t, worker.validateSafeModeForeignKeyUpdate([]*job{j}))
+	})
 }
 
 func TestExecuteBatchJobsWithForeignKey(t *testing.T) {

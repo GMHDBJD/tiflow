@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
+	dmlog "github.com/pingcap/tiflow/dm/pkg/log"
 	"github.com/pingcap/tiflow/sync_diff_inspector/chunk"
 	"github.com/pingcap/tiflow/sync_diff_inspector/progress"
 	"github.com/pingcap/tiflow/sync_diff_inspector/source/common"
@@ -41,14 +42,27 @@ type RandomIterator struct {
 	dbConn *sql.DB
 }
 
-// a wrapper for get row count to integrate failpoint.
+// getRowCount counts rows with redaction-aware query logging and a failpoint.
 func getRowCount(ctx context.Context, db dbutil.QueryExecutor, schemaName string, tableName string, where string, args []any) (int64, error) {
 	failpoint.Inject("getRowCount", func(val failpoint.Value) {
 		if count, ok := val.(int); ok {
 			failpoint.Return(int64(count), nil)
 		}
 	})
-	return dbutil.GetRowCount(ctx, db, schemaName, tableName, where, args)
+	query := fmt.Sprintf("SELECT COUNT(1) cnt FROM %s", dbutil.TableName(schemaName, tableName))
+	if len(where) > 0 {
+		query += fmt.Sprintf(" WHERE %s", where)
+	}
+	log.Debug("get row count", dmlog.ZapRedact(zap.String("sql", query)), dmlog.ZapRedact(zap.Reflect("args", args)))
+
+	var cnt sql.NullInt64
+	if err := db.QueryRowContext(ctx, query, args...).Scan(&cnt); err != nil {
+		return 0, errors.Trace(err)
+	}
+	if !cnt.Valid {
+		return 0, errors.NotFoundf("table `%s`.`%s`", schemaName, tableName)
+	}
+	return cnt.Int64, nil
 }
 
 // NewRandomIterator return a new iterator
@@ -79,7 +93,7 @@ func NewRandomIteratorWithCheckpoint(
 		return nil, errors.Trace(err)
 	}
 
-	chunkRange := chunk.NewChunkRange()
+	chunkRange := chunk.NewChunkRange(table.Info)
 
 	// Below logic is modified from BucketIterator
 	// It's used to find the index which can match the split fields in RandomIterator.
@@ -188,7 +202,9 @@ NEXTINDEX:
 		chunks = chunks[:(len(chunks) - v.(int))]
 	})
 
-	progress.StartTable(progressID, len(chunks), true)
+	if progressID != "" {
+		progress.StartTable(progressID, len(chunks), true)
+	}
 	return &RandomIterator{
 		table:     table,
 		chunkSize: chunkSize,
@@ -212,9 +228,14 @@ func (s *RandomIterator) Next() (*chunk.Range, error) {
 			lowerBounds[i] = bound.Lower
 			upperBounds[i] = bound.Upper
 		}
-		log.Info("failpoint print-chunk-info injected (random splitter)", zap.Strings("lowerBounds", lowerBounds), zap.Strings("upperBounds", upperBounds), zap.String("indexCode", c.Index.ToString()))
+		log.Info("failpoint print-chunk-info injected (random splitter)", dmlog.ZapRedact(zap.Strings("lowerBounds", lowerBounds)), dmlog.ZapRedact(zap.Strings("upperBounds", upperBounds)), zap.String("indexCode", c.Index.ToString()))
 	})
 	return c, nil
+}
+
+// Len returns the total number of chunks.
+func (s *RandomIterator) Len() int {
+	return len(s.chunks)
 }
 
 // Close close the iterator
@@ -280,7 +301,7 @@ func splitRangeByRandom(ctx context.Context, db *sql.DB, chunk *chunk.Range, cou
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	log.Debug("get split values by random", zap.Stringer("chunk", chunk), zap.Int("random values num", len(randomValues)))
+	log.Debug("get split values by random", dmlog.ZapRedact(zap.Stringer("chunk", chunk)), zap.Int("random values num", len(randomValues)))
 	for i := 0; i <= len(randomValues); i++ {
 		newChunk := chunk.Copy()
 
@@ -299,6 +320,6 @@ func splitRangeByRandom(ctx context.Context, db *sql.DB, chunk *chunk.Range, cou
 		}
 		chunks = append(chunks, newChunk)
 	}
-	log.Debug("split range by random", zap.Stringer("origin chunk", chunk), zap.Int("split num", len(chunks)))
+	log.Debug("split range by random", dmlog.ZapRedact(zap.Stringer("origin chunk", chunk)), zap.Int("split num", len(chunks)))
 	return chunks, nil
 }

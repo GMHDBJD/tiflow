@@ -87,6 +87,9 @@ func TestIsResumableError(t *testing.T) {
 		{errors.New("unknown error"), true},
 		{terror.ErrNotSet.Delegate(&tmysql.SQLError{Code: 1236, Message: "Could not find first log file name in binary log index file", State: tmysql.DefaultMySQLState}), false},
 		{terror.ErrNotSet.Delegate(&tmysql.SQLError{Code: 1236, Message: "The slave is connecting using CHANGE MASTER TO MASTER_AUTO_POSITION = 1, but the master has purged binary logs containing GTIDs that the slave requires", State: tmysql.DefaultMySQLState}), false},
+		{terror.ErrLoadLightningRuntime.Delegate(errors.New("Table t1 is in mode Import")), true},
+		{terror.ErrLoadLightningRuntime.Delegate(errors.New("table t1 is in mode import")), true},
+		{terror.ErrLoadLightningRuntime.Delegate(errors.New("Table t1 IS IN MODE IMPORT")), true},
 		{terror.ErrLoadLightningRuntime.Delegate(common.ErrDBConnect), false},
 	}
 
@@ -139,4 +142,18 @@ func TestIsResumableRelayError(t *testing.T) {
 		err := NewProcessError(tc.err)
 		require.Equal(t, tc.resumable, IsResumableRelayError(err))
 	}
+}
+
+func TestProcessErrorURLCredentials(t *testing.T) {
+	raw := errors.New("AccessDenied: Get https://bucket/path?X-Amz-Signature=private-sig status code: 403 request id: test-id")
+	err := terror.ErrDumpUnitRuntime.Delegate(raw, "fail to remove output directory: s3://bucket/path?secret-access-key=private-sk")
+	before := err.Error()
+	result := NewProcessError(err)
+	require.NotContains(t, result.String(), "private-")
+	require.Equal(t, int32(32001), result.ErrCode)
+	require.Contains(t, result.RawCause, "AccessDenied")
+	require.Contains(t, result.RawCause, "status code: 403")
+	require.Contains(t, result.RawCause, "request id: test-id")
+	require.Equal(t, before, err.Error())
+	require.NotContains(t, NewProcessError(raw).Message, "private-")
 }

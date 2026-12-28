@@ -166,6 +166,87 @@ func TestSubTaskAdjustFail(t *testing.T) {
 			},
 			"Message: online scheme rtc not supported",
 		},
+		{
+			func() *SubTaskConfig {
+				cfg := newSubTaskConfig()
+				cfg.ShardMode = ShardPessimistic
+				cfg.LoaderConfig.ImportMode = LoadModeImportInto
+				return cfg
+			},
+			"Message: import-into mode does not support sharding",
+		},
+		{
+			func() *SubTaskConfig {
+				cfg := newSubTaskConfig()
+				cfg.ShardMode = ShardPessimistic
+				cfg.LoaderConfig.ImportMode = "ImPorT-InTo"
+				return cfg
+			},
+			"Message: import-into mode does not support sharding",
+		},
+		{
+			func() *SubTaskConfig {
+				cfg := newSubTaskConfig()
+				cfg.IsSharding = true
+				cfg.LoaderConfig.ImportMode = LoadModeImportInto
+				return cfg
+			},
+			"Message: import-into mode does not support sharding",
+		},
+		{
+			func() *SubTaskConfig {
+				cfg := newSubTaskConfig()
+				cfg.LoaderConfig.ImportMode = LoadModeImportInto
+				cfg.LoaderConfig.Dir = "/local/path"
+				return cfg
+			},
+			"Message: import-into mode requires shared storage",
+		},
+		{
+			func() *SubTaskConfig {
+				cfg := newSubTaskConfig()
+				cfg.LoaderConfig.ImportMode = "ImPorT-InTo"
+				cfg.LoaderConfig.Dir = "/local/path"
+				return cfg
+			},
+			"Message: import-into mode requires shared storage",
+		},
+		{
+			func() *SubTaskConfig {
+				cfg := newSubTaskConfig()
+				cfg.LoaderConfig.ImportMode = LoadModeImportInto
+				cfg.LoaderConfig.Dir = "./relative/path"
+				return cfg
+			},
+			"Message: import-into mode requires shared storage",
+		},
+		{
+			func() *SubTaskConfig {
+				cfg := newSubTaskConfig()
+				cfg.LoaderConfig.ImportMode = LoadModeImportInto
+				cfg.LoaderConfig.Dir = ""
+				return cfg
+			},
+			"Message: import-into mode requires shared storage",
+		},
+		{
+			func() *SubTaskConfig {
+				cfg := newSubTaskConfig()
+				cfg.To.Session = map[string]string{"foreign_key_checks": "1"}
+				cfg.SyncerConfig.Compact = true
+				return cfg
+			},
+			"Message: `compact` is not supported when foreign_key_checks=1",
+		},
+		{
+			func() *SubTaskConfig {
+				cfg := newSubTaskConfig()
+				cfg.To.Session = map[string]string{"foreign_key_checks": "1"}
+				cfg.SyncerConfig.MultipleRows = true
+				return cfg
+			},
+			"Message: `multiple-rows` is not supported when foreign_key_checks=1",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -173,6 +254,21 @@ func TestSubTaskAdjustFail(t *testing.T) {
 		err := cfg.Adjust(true)
 		require.ErrorContains(t, err, tc.errMsg)
 	}
+}
+
+func TestSubTaskAdjustAllowsDMLBoundaryOptionsWhenForeignKeyChecksOff(t *testing.T) {
+	cfg := &SubTaskConfig{
+		Name:     "test-task",
+		SourceID: "mysql-instance-01",
+		To: dbconfig.DBConfig{
+			Session: map[string]string{"foreign_key_checks": "0"},
+		},
+		SyncerConfig: SyncerConfig{
+			Compact:      true,
+			MultipleRows: true,
+		},
+	}
+	require.NoError(t, cfg.Adjust(false))
 }
 
 func TestSubTaskBlockAllowList(t *testing.T) {
@@ -302,6 +398,25 @@ func TestSubTaskAdjustLoaderS3Dir(t *testing.T) {
 	require.Equal(t, "1invalid:", cfg.LoaderConfig.Dir)
 }
 
+func TestStorageCredentialsInConfigErrors(t *testing.T) {
+	for _, tc := range []struct {
+		dir  string
+		mode LoadMode
+	}{
+		{"s3://bucket/path?access-key=private-ak&secret-access-key=private-sk", LoadModeLoader},
+		{"s3://bucket:bad/path?secret-access-key=private-sk", LoadModeSQL},
+	} {
+		cfg := &SubTaskConfig{
+			Name: "task-one", SourceID: "source-one", Mode: ModeAll,
+			LoaderConfig: LoaderConfig{Dir: tc.dir, ImportMode: tc.mode, PoolSize: defaultPoolSize},
+		}
+		err := cfg.Adjust(false)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "private-")
+		require.Equal(t, tc.dir, cfg.Dir)
+	}
+}
+
 func TestDBConfigClone(t *testing.T) {
 	a := &dbconfig.DBConfig{
 		Host:     "127.0.0.1",
@@ -418,4 +533,57 @@ func TestSubTaskConfigMarshalAtomic(t *testing.T) {
 
 	require.Equal(t, cfg.IOTotalBytes.Load(), uint64(110))
 	require.Equal(t, cfg.DumpIOTotalBytes.Load(), uint64(210))
+}
+
+func TestLoaderConfigImportModeImportInto(t *testing.T) {
+	cfg := &SubTaskConfig{
+		Name:     "test",
+		SourceID: "source",
+		Mode:     ModeFull,
+		From: dbconfig.DBConfig{
+			Host: "127.0.0.1",
+			Port: 3306,
+			User: "root",
+		},
+		To: dbconfig.DBConfig{
+			Host: "127.0.0.1",
+			Port: 4000,
+			User: "root",
+		},
+	}
+
+	// Test import-into mode is valid
+	cfg.LoaderConfig = LoaderConfig{
+		PoolSize:   defaultPoolSize,
+		Dir:        "s3://bucket/prefix",
+		ImportMode: LoadModeImportInto,
+	}
+	err := cfg.Adjust(false)
+	require.NoError(t, err)
+	require.Equal(t, LoadModeImportInto, cfg.LoaderConfig.ImportMode)
+
+	// Test invalid mode
+	cfg.LoaderConfig = LoaderConfig{
+		PoolSize:   defaultPoolSize,
+		Dir:        "s3://bucket/prefix",
+		ImportMode: "invalid-mode",
+	}
+	err = cfg.Adjust(false)
+	require.ErrorContains(t, err, "invalid load mode")
+}
+
+func TestSubTaskConfigRedacted(t *testing.T) {
+	cfg := NewSubTaskConfig()
+	cfg.Name = "task-one"
+	cfg.LoaderConfig.Dir = "./dump"
+	require.Equal(t, cfg.String(), cfg.Redacted().String(),
+		"log formatting must not change for ordinary configurations")
+	raw := "s3://bucket/path?access-key=private-ak&secret-access-key=private-sk"
+	cfg.LoaderConfig.Dir = raw
+	before := cfg.String()
+	output := cfg.Redacted().String()
+	require.NotContains(t, output, "private-")
+	require.Contains(t, output, "bucket/path")
+	require.Equal(t, before, cfg.String())
+	require.Equal(t, raw, cfg.LoaderConfig.Dir)
 }

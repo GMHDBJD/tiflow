@@ -213,7 +213,10 @@ func (h APIV2HelpersImpl) verifyCreateChangefeedConfig(
 	// verify replicaConfig
 	sinkURIParsed, err := url.Parse(cfg.SinkURI)
 	if err != nil {
-		return nil, cerror.WrapError(cerror.ErrSinkURIInvalid, err)
+		return nil, cerror.WrapError(
+			cerror.ErrSinkURIInvalid,
+			util.MaskSensitiveDataInURLError(err),
+			util.MaskSensitiveDataInURIForError(cfg.SinkURI))
 	}
 	err = replicaCfg.ValidateAndAdjust(sinkURIParsed)
 	if err != nil {
@@ -317,9 +320,16 @@ func (h APIV2HelpersImpl) verifyUpdateChangefeedConfig(
 	if cfg.ReplicaConfig != nil {
 		configUpdated = true
 		newInfo.Config = cfg.ReplicaConfig.ToInternalReplicaConfig()
+		if err := newInfo.Config.RestoreMaskedSensitiveData(oldInfo.Config); err != nil {
+			return nil, nil, cerror.ErrChangefeedUpdateRefused.GenWithStackByCause(err)
+		}
 	}
 	// If the sinkURI is empty, we keep the old sinkURI.
-	if cfg.SinkURI != "" {
+	if cfg.SinkURI != "" && cfg.SinkURI != util.MaskSensitiveDataInURIForError(oldInfo.SinkURI) {
+		if util.HasMaskedSensitiveDataInURI(cfg.SinkURI) {
+			return nil, nil, cerror.ErrChangefeedUpdateRefused.GenWithStack(
+				"updated sink URI contains a masked credential; provide the full URI")
+		}
 		sinkURIUpdated = true
 		newInfo.SinkURI = cfg.SinkURI
 	}
@@ -343,6 +353,10 @@ func (h APIV2HelpersImpl) verifyUpdateChangefeedConfig(
 		}
 		sinkURIParsed, err := url.Parse(sinkURI)
 		if err != nil {
+			err = cerror.WrapError(
+				cerror.ErrSinkURIInvalid,
+				util.MaskSensitiveDataInURLError(err),
+				util.MaskSensitiveDataInURIForError(sinkURI))
 			return nil, nil, cerror.ErrChangefeedUpdateRefused.GenWithStackByCause(err)
 		}
 		err = newInfo.Config.ValidateAndAdjust(sinkURIParsed)

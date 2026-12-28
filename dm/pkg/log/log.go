@@ -17,7 +17,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pingcap/errors"
 	pclog "github.com/pingcap/log"
@@ -33,6 +35,9 @@ const (
 	defaultLogLevel   = "info"
 	defaultLogMaxDays = 7
 	defaultLogMaxSize = 512 // MB
+
+	retryLogSampleInterval = time.Minute
+	retryLogSampleFirst    = 10
 )
 
 // Config serializes log related config in toml/json.
@@ -150,6 +155,33 @@ func With(fields ...zap.Field) Logger {
 	return Logger{appLogger.With(fields...)}
 }
 
+func sampleLoggerFactory(base *zap.Logger, tick time.Duration, first int, fields ...zap.Field) func() *zap.Logger {
+	if base == nil {
+		base = zap.NewNop()
+	}
+
+	var (
+		once   sync.Once
+		logger *zap.Logger
+	)
+
+	return func() *zap.Logger {
+		once.Do(func() {
+			sampleCore := zap.WrapCore(func(core zapcore.Core) zapcore.Core {
+				return zapcore.NewSamplerWithOptions(core, tick, first, 0)
+			})
+			logger = base.With(fields...).With(zap.String("sampled", "")).WithOptions(sampleCore)
+		})
+		return logger
+	}
+}
+
+// NewRetrySampleLogger creates a logger that caps repeated retry logs with the
+// same level and message to retryLogSampleFirst entries per sampling window.
+func NewRetrySampleLogger(base Logger, fields ...zap.Field) *zap.Logger {
+	return sampleLoggerFactory(base.Logger, retryLogSampleInterval, retryLogSampleFirst, fields...)()
+}
+
 // SetLevel modifies the log level of the global logger. Returns the previous
 // level.
 func SetLevel(level zapcore.Level) zapcore.Level {
@@ -199,7 +231,7 @@ func WithCtx(ctx context.Context) Logger {
 var enabledRedactLog atomic.Bool
 
 func init() {
-	SetRedactLog(false)
+	SetRedactLog(true)
 }
 
 // IsRedactLogEnabled indicates whether the log desensitization is enabled.
@@ -218,6 +250,17 @@ func RedactString(arg string) string {
 		return "?"
 	}
 	return arg
+}
+
+// ZapRedact omits a field's value when log redaction is enabled. It preserves
+// skipped fields, including zap.Error(nil), and the original field when disabled.
+// Use it for value fields; structural fields such as zap.Namespace must not be
+// redacted with this helper.
+func ZapRedact(field zap.Field) zap.Field {
+	if !IsRedactLogEnabled() || field.Type == zapcore.SkipType {
+		return field
+	}
+	return zap.String(field.Key, "?")
 }
 
 // ZapRedactString receives string argument and return omitted information in zap.Field if redact log enabled.

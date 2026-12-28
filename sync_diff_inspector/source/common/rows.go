@@ -18,7 +18,10 @@ import (
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
+	dmlog "github.com/pingcap/tiflow/dm/pkg/log"
 	"github.com/pingcap/tiflow/sync_diff_inspector/utils"
 	"go.uber.org/zap"
 )
@@ -33,6 +36,8 @@ type RowData struct {
 type RowDatas struct {
 	Rows         []RowData
 	OrderKeyCols []*model.ColumnInfo
+	Collators    []collate.Collator
+	Ctx          types.Context
 }
 
 // Len returns the number of rows
@@ -42,14 +47,14 @@ func (r RowDatas) Len() int {
 
 // Less compares two rows
 func (r RowDatas) Less(i, j int) bool {
-	for _, col := range r.OrderKeyCols {
+	for idx, col := range r.OrderKeyCols {
 		col1, ok := r.Rows[i].Data[col.Name.O]
 		if !ok {
-			log.Fatal("data don't have column", zap.String("column", col.Name.O), zap.Reflect("data", r.Rows[i].Data))
+			log.Fatal("data don't have column", zap.String("column", col.Name.O), dmlog.ZapRedact(zap.Reflect("data", r.Rows[i].Data)))
 		}
 		col2, ok := r.Rows[j].Data[col.Name.O]
 		if !ok {
-			log.Fatal("data don't have column", zap.String("column", col.Name.O), zap.Reflect("data", r.Rows[j].Data))
+			log.Fatal("data don't have column", zap.String("column", col.Name.O), dmlog.ZapRedact(zap.Reflect("data", r.Rows[j].Data)))
 		}
 
 		switch {
@@ -65,19 +70,23 @@ func (r RowDatas) Less(i, j int) bool {
 		strData2 := string(col2.Data)
 
 		if utils.NeedQuotes(col.FieldType.GetType()) {
-			if strData1 == strData2 {
+			strData1 := types.NewCollationStringDatum(strData1, "")
+			strData2 := types.NewCollationStringDatum(strData2, "")
+			cmp, _ := strData1.Compare(r.Ctx, &strData2, r.Collators[idx])
+
+			if cmp == 0 {
 				continue
 			}
-			return strData1 < strData2
+			return cmp < 0
 		}
 
 		num1, err1 := strconv.ParseFloat(strData1, 64)
 		if err1 != nil {
-			log.Fatal("convert string to float failed", zap.String("column", col.Name.O), zap.String("data", strData1), zap.Error(err1))
+			log.Fatal("convert string to float failed", zap.String("column", col.Name.O), dmlog.ZapRedact(zap.String("data", strData1)), dmlog.ZapRedact(zap.Error(err1)))
 		}
 		num2, err2 := strconv.ParseFloat(strData2, 64)
 		if err2 != nil {
-			log.Fatal("convert string to float failed", zap.String("column", col.Name.O), zap.String("data", strData2), zap.Error(err2))
+			log.Fatal("convert string to float failed", zap.String("column", col.Name.O), dmlog.ZapRedact(zap.String("data", strData2)), dmlog.ZapRedact(zap.Error(err2)))
 		}
 
 		if num1 == num2 {
