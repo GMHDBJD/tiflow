@@ -32,6 +32,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tiflow/dm/checker"
 	"github.com/pingcap/tiflow/dm/config"
 	"github.com/pingcap/tiflow/dm/openapi"
@@ -1053,12 +1054,13 @@ func (s *OpenAPIViewSuite) TestTaskRoundTripKeepsStorageCredentials() {
 	var taskList openapi.GetTaskListResponse
 	s.NoError(result.UnmarshalBodyToObject(&taskList))
 	s.Require().Len(taskList.Data, 1)
-	s.Equal(dataDir, *taskList.Data[0].SourceConfig.FullMigrateConf.DataDir)
+	redactedDataDir := objstore.RedactURL(dataDir)
+	s.Equal(redactedDataDir, *taskList.Data[0].SourceConfig.FullMigrateConf.DataDir)
 	result = testutil.NewRequest().Get(task1URL).GoWithHTTPHandler(s.T(), s1.openapiHandles)
 	s.Equal(http.StatusOK, result.Code())
 	var readTask openapi.Task
 	s.NoError(result.UnmarshalBodyToObject(&readTask))
-	s.Equal(dataDir, *readTask.SourceConfig.FullMigrateConf.DataDir)
+	s.Equal(redactedDataDir, *readTask.SourceConfig.FullMigrateConf.DataDir)
 
 	batch := 1000
 	readTask.SourceConfig.IncrMigrateConf.ReplBatch = &batch
@@ -1106,7 +1108,7 @@ func (s *OpenAPIViewSuite) TestTaskRoundTripKeepsStorageCredentials() {
 	s.Equal(http.StatusOK, result.Code())
 	var readTemplate openapi.Task
 	s.NoError(result.UnmarshalBodyToObject(&readTemplate))
-	s.Equal(dataDir, *readTemplate.SourceConfig.FullMigrateConf.DataDir)
+	s.Equal(redactedDataDir, *readTemplate.SourceConfig.FullMigrateConf.DataDir)
 	readTemplate.SourceConfig.IncrMigrateConf.ReplBatch = &batch
 	result = testutil.NewRequest().Put(templateURL+"/"+task.Name).WithJsonBody(readTemplate).GoWithHTTPHandler(s.T(), s1.openapiHandles)
 	s.Equal(http.StatusOK, result.Code(), result.Recorder.Body.String())

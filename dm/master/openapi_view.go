@@ -28,6 +28,7 @@ import (
 	ginmiddleware "github.com/deepmap/oapi-codegen/pkg/gin-middleware"
 	"github.com/gin-gonic/gin"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
 	"github.com/pingcap/tiflow/dm/config"
 	"github.com/pingcap/tiflow/dm/master/workerrpc"
@@ -463,6 +464,7 @@ func (s *Server) DMAPICreateTask(c *gin.Context) {
 		return
 	}
 	res.CheckResult = redact.Text(res.CheckResult)
+	res.Task = *redactOpenAPITaskDataDir(&res.Task)
 	c.IndentedJSON(http.StatusCreated, res)
 }
 
@@ -479,6 +481,7 @@ func (s *Server) DMAPIUpdateTask(c *gin.Context, taskName string) {
 		return
 	}
 	res.CheckResult = redact.Text(res.CheckResult)
+	res.Task = *redactOpenAPITaskDataDir(&res.Task)
 	c.IndentedJSON(http.StatusOK, res)
 }
 
@@ -509,7 +512,20 @@ func (s *Server) DMAPIGetTask(c *gin.Context, taskName string, params openapi.DM
 		_ = c.Error(err)
 		return
 	}
-	c.IndentedJSON(http.StatusOK, task)
+	c.IndentedJSON(http.StatusOK, redactOpenAPITaskDataDir(task))
+}
+
+func redactOpenAPITaskDataDir(task *openapi.Task) *openapi.Task {
+	if task == nil || task.SourceConfig.FullMigrateConf == nil || task.SourceConfig.FullMigrateConf.DataDir == nil {
+		return task
+	}
+	result := *task
+	result.SourceConfig = task.SourceConfig
+	fullMigrateConf := *task.SourceConfig.FullMigrateConf
+	dataDir := objstore.RedactURL(*fullMigrateConf.DataDir)
+	fullMigrateConf.DataDir = &dataDir
+	result.SourceConfig.FullMigrateConf = &fullMigrateConf
+	return &result
 }
 
 // DMAPIGetTaskStatus url is:(GET /api/v1/tasks/{task-name}/status).
@@ -532,6 +548,10 @@ func (s *Server) DMAPIGetTaskList(c *gin.Context, params openapi.DMAPIGetTaskLis
 	if err != nil {
 		_ = c.Error(err)
 		return
+	}
+	for i := range taskList {
+		task := redactOpenAPITaskDataDir(&taskList[i])
+		taskList[i] = *task
 	}
 	resp := openapi.GetTaskListResponse{Total: len(taskList), Data: taskList}
 	c.IndentedJSON(http.StatusOK, resp)
@@ -838,6 +858,7 @@ func (s *Server) DMAPIConvertTask(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
+	*task = *redactOpenAPITaskDataDir(task)
 	c.IndentedJSON(http.StatusOK, openapi.ConverterTaskResponse{Task: *task, TaskConfigFile: taskCfg.String()})
 }
 
@@ -893,7 +914,7 @@ func (s *Server) DMAPICreateTaskTemplate(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
-	c.IndentedJSON(http.StatusCreated, task)
+	c.IndentedJSON(http.StatusCreated, redactOpenAPITaskDataDir(task))
 }
 
 // DMAPIGetTaskTemplateList get task_config_template list url is: (GET /api/v1/tasks/templates).
@@ -905,7 +926,7 @@ func (s *Server) DMAPIGetTaskTemplateList(c *gin.Context) {
 	}
 	taskList := make([]openapi.Task, len(TaskConfigList))
 	for i, TaskConfig := range TaskConfigList {
-		taskList[i] = *TaskConfig
+		taskList[i] = *redactOpenAPITaskDataDir(TaskConfig)
 	}
 	resp := openapi.GetTaskListResponse{Total: len(TaskConfigList), Data: taskList}
 	c.IndentedJSON(http.StatusOK, resp)
@@ -931,7 +952,7 @@ func (s *Server) DMAPIGetTaskTemplate(c *gin.Context, taskName string) {
 		_ = c.Error(terror.ErrOpenAPITaskConfigNotExist.Generate(taskName))
 		return
 	}
-	c.IndentedJSON(http.StatusOK, task)
+	c.IndentedJSON(http.StatusOK, redactOpenAPITaskDataDir(task))
 }
 
 // DMAPUpdateTaskTemplate update task_config_template url is: (PUT /api/v1/tasks/templates/{task-name}).
@@ -955,7 +976,7 @@ func (s *Server) DMAPUpdateTaskTemplate(c *gin.Context, taskName string) {
 		_ = c.Error(err)
 		return
 	}
-	c.IndentedJSON(http.StatusOK, task)
+	c.IndentedJSON(http.StatusOK, redactOpenAPITaskDataDir(task))
 }
 
 func terrorHTTPErrorHandler() gin.HandlerFunc {
