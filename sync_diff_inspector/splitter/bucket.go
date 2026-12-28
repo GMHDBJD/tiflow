@@ -23,6 +23,8 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
+	dmlog "github.com/pingcap/tiflow/dm/pkg/log"
+	tiflowdbutil "github.com/pingcap/tiflow/pkg/dbutil"
 	"github.com/pingcap/tiflow/sync_diff_inspector/chunk"
 	"github.com/pingcap/tiflow/sync_diff_inspector/progress"
 	"github.com/pingcap/tiflow/sync_diff_inspector/source/common"
@@ -137,7 +139,7 @@ func (s *BucketIterator) Next() (*chunk.Range, error) {
 			lowerBounds[i] = bound.Lower
 			upperBounds[i] = bound.Upper
 		}
-		log.Info("failpoint print-chunk-info injected (bucket splitter)", zap.Strings("lowerBounds", lowerBounds), zap.Strings("upperBounds", upperBounds), zap.String("indexCode", c.Index.ToString()))
+		log.Info("failpoint print-chunk-info injected (bucket splitter)", dmlog.ZapRedact(zap.Strings("lowerBounds", lowerBounds)), dmlog.ZapRedact(zap.Strings("upperBounds", upperBounds)), zap.String("indexCode", c.Index.ToString()))
 	})
 	return c, nil
 }
@@ -149,7 +151,7 @@ func (s *BucketIterator) init(ctx context.Context, startRange *RangeInfo) error 
 	}
 
 	s.nextChunk = 0
-	buckets, err := dbutil.GetBucketsInfo(ctx, s.dbConn, s.table.Schema, s.table.Table, s.table.Info)
+	buckets, err := tiflowdbutil.GetBucketsInfo(ctx, s.dbConn, s.table.Schema, s.table.Table, s.table.Info)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -200,7 +202,7 @@ NEXTINDEX:
 			// the random splitter.
 			return errors.NotFoundf("index %s in buckets info", index.Name.O)
 		}
-		log.Debug("buckets for index", zap.String("index", index.Name.O), zap.Reflect("buckets", buckets))
+		log.Debug("buckets for index", zap.String("index", index.Name.O), dmlog.ZapRedact(zap.Reflect("buckets", buckets)))
 
 		s.buckets = bucket
 		s.indexColumns = indexColumns
@@ -283,7 +285,7 @@ func (s *BucketIterator) produceChunks(ctx context.Context, startRange *RangeInf
 			return
 		}
 		latestCount = s.buckets[c.Index.BucketIndexRight].Count
-		nextUpperValues, err := dbutil.AnalyzeValuesFromBuckets(s.buckets[c.Index.BucketIndexRight].UpperBound, s.indexColumns)
+		nextUpperValues, err := utils.AnalyzeValuesFromBuckets(s.buckets[c.Index.BucketIndexRight].UpperBound, s.indexColumns)
 		if err != nil {
 			select {
 			case <-ctx.Done():
@@ -296,7 +298,7 @@ func (s *BucketIterator) produceChunks(ctx context.Context, startRange *RangeInf
 		// build left chunks for this bucket
 		leftCnt := c.Index.ChunkCnt - c.Index.ChunkIndex - 1
 		if leftCnt > 0 {
-			chunkRange := chunk.NewChunkRange()
+			chunkRange := chunk.NewChunkRange(s.table.Info)
 			chunkRange.IndexColumnNames = utils.GetColumnNames(s.indexColumns)
 
 			for i, column := range s.indexColumns {
@@ -320,7 +322,7 @@ func (s *BucketIterator) produceChunks(ctx context.Context, startRange *RangeInf
 			continue
 		}
 
-		upperValues, err = dbutil.AnalyzeValuesFromBuckets(s.buckets[i].UpperBound, s.indexColumns)
+		upperValues, err = utils.AnalyzeValuesFromBuckets(s.buckets[i].UpperBound, s.indexColumns)
 		if err != nil {
 			select {
 			case <-ctx.Done():
@@ -329,7 +331,7 @@ func (s *BucketIterator) produceChunks(ctx context.Context, startRange *RangeInf
 			return
 		}
 
-		chunkRange := chunk.NewChunkRange()
+		chunkRange := chunk.NewChunkRange(s.table.Info)
 		chunkRange.IndexColumnNames = utils.GetColumnNames(s.indexColumns)
 		for j, column := range s.indexColumns {
 			var lowerValue, upperValue string
@@ -367,7 +369,7 @@ func (s *BucketIterator) produceChunks(ctx context.Context, startRange *RangeInf
 	}
 
 	// merge the rest keys into one chunk
-	chunkRange := chunk.NewChunkRange()
+	chunkRange := chunk.NewChunkRange(s.table.Info)
 	chunkRange.IndexColumnNames = utils.GetColumnNames(s.indexColumns)
 	if len(lowerValues) > 0 {
 		for j, column := range s.indexColumns {

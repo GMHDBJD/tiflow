@@ -35,6 +35,32 @@ import (
 	"go.uber.org/atomic"
 )
 
+func TestIsForeignKeyChecksEnabled(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		session  map[string]string
+		expected bool
+	}{
+		{name: "nil session", session: nil, expected: false},
+		{name: "disabled", session: map[string]string{"foreign_key_checks": "0"}, expected: false},
+		{name: "enabled numeric", session: map[string]string{"foreign_key_checks": "1"}, expected: true},
+		{name: "enabled literal", session: map[string]string{"FOREIGN_KEY_CHECKS": "ON"}, expected: true},
+		{name: "enabled quoted", session: map[string]string{"foreign_key_checks": "'1'"}, expected: true},
+		{name: "other value", session: map[string]string{"foreign_key_checks": "off"}, expected: false},
+		{name: "unrelated", session: map[string]string{"sql_mode": ""}, expected: false},
+	}
+
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, c.expected, IsForeignKeyChecksEnabled(c.session))
+		})
+	}
+}
+
 var correctTaskConfig = `---
 name: test
 task-mode: all
@@ -507,6 +533,35 @@ func wordCount(s string) map[string]int {
 	}
 
 	return wordCount
+}
+
+func TestTaskConfigImportIntoMultiSourceRejected(t *testing.T) {
+	t.Parallel()
+
+	taskCfg := NewTaskConfig()
+	taskCfg.Name = "test"
+	taskCfg.TaskMode = ModeAll
+	taskCfg.TargetDB = &dbconfig.DBConfig{
+		Host:     "127.0.0.1",
+		Port:     4000,
+		User:     "root",
+		Password: "",
+	}
+
+	importIntoLoader := DefaultLoaderConfig()
+	importIntoLoader.ImportMode = LoadModeImportInto
+	taskCfg.MySQLInstances = []*MySQLInstance{
+		{
+			SourceID: "mysql-replica-01",
+			Loader:   &importIntoLoader,
+		},
+		{
+			SourceID: "mysql-replica-02",
+		},
+	}
+
+	err := taskCfg.Adjust()
+	require.ErrorContains(t, err, "import-into mode does not support sharding")
 }
 
 func TestGenAndFromSubTaskConfigs(t *testing.T) {
@@ -1195,4 +1250,21 @@ func TestTaskYamlForDowngrade(t *testing.T) {
 	decryptedPass, err := utils.Decrypt(newCfg.TargetDB.Password)
 	require.NoError(t, err)
 	require.Equal(t, originCfg.TargetDB.Password, decryptedPass)
+}
+
+func TestTaskConfigRedacted(t *testing.T) {
+	cfg := NewTaskConfig()
+	cfg.Name = "task-one"
+	cfg.Loaders["local"] = &LoaderConfig{Dir: "./dump"}
+	require.Equal(t, cfg.String(), cfg.Redacted().String(),
+		"get-config formatting must not change for ordinary configurations")
+	raw := "s3://bucket/path?access-key=private-ak&secret-access-key=private-sk"
+	cfg.Loaders["remote"] = &LoaderConfig{Dir: raw}
+	cfg.MySQLInstances = []*MySQLInstance{{Loader: cfg.Loaders["remote"]}}
+	before := cfg.String()
+	output := cfg.Redacted().String()
+	require.NotContains(t, output, "private-")
+	require.Contains(t, output, "bucket/path")
+	require.Equal(t, before, cfg.String())
+	require.Equal(t, raw, cfg.MySQLInstances[0].Loader.Dir)
 }

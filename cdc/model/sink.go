@@ -96,7 +96,7 @@ func (b *ColumnFlagType) UnsetIsBinary() {
 
 // IsBinary shows whether BinaryFlag is set
 func (b ColumnFlagType) IsBinary() bool {
-	return (util.Flag)(b).HasAll(util.Flag(BinaryFlag))
+	return util.Flag(b).HasAll(util.Flag(BinaryFlag))
 }
 
 // SetIsHandleKey sets HandleKey
@@ -111,7 +111,7 @@ func (b *ColumnFlagType) UnsetIsHandleKey() {
 
 // IsHandleKey shows whether HandleKey is set
 func (b ColumnFlagType) IsHandleKey() bool {
-	return (util.Flag)(b).HasAll(util.Flag(HandleKeyFlag))
+	return util.Flag(b).HasAll(util.Flag(HandleKeyFlag))
 }
 
 // SetIsGeneratedColumn sets GeneratedColumn
@@ -126,7 +126,7 @@ func (b *ColumnFlagType) UnsetIsGeneratedColumn() {
 
 // IsGeneratedColumn shows whether GeneratedColumn is set
 func (b ColumnFlagType) IsGeneratedColumn() bool {
-	return (util.Flag)(b).HasAll(util.Flag(GeneratedColumnFlag))
+	return util.Flag(b).HasAll(util.Flag(GeneratedColumnFlag))
 }
 
 // SetIsPrimaryKey sets PrimaryKeyFlag
@@ -141,7 +141,7 @@ func (b *ColumnFlagType) UnsetIsPrimaryKey() {
 
 // IsPrimaryKey shows whether PrimaryKeyFlag is set
 func (b ColumnFlagType) IsPrimaryKey() bool {
-	return (util.Flag)(b).HasAll(util.Flag(PrimaryKeyFlag))
+	return util.Flag(b).HasAll(util.Flag(PrimaryKeyFlag))
 }
 
 // SetIsUniqueKey sets UniqueKeyFlag
@@ -156,12 +156,12 @@ func (b *ColumnFlagType) UnsetIsUniqueKey() {
 
 // IsUniqueKey shows whether UniqueKeyFlag is set
 func (b ColumnFlagType) IsUniqueKey() bool {
-	return (util.Flag)(b).HasAll(util.Flag(UniqueKeyFlag))
+	return util.Flag(b).HasAll(util.Flag(UniqueKeyFlag))
 }
 
 // IsMultipleKey shows whether MultipleKeyFlag is set
 func (b ColumnFlagType) IsMultipleKey() bool {
-	return (util.Flag)(b).HasAll(util.Flag(MultipleKeyFlag))
+	return util.Flag(b).HasAll(util.Flag(MultipleKeyFlag))
 }
 
 // SetIsMultipleKey sets MultipleKeyFlag
@@ -176,7 +176,7 @@ func (b *ColumnFlagType) UnsetIsMultipleKey() {
 
 // IsNullable shows whether NullableFlag is set
 func (b ColumnFlagType) IsNullable() bool {
-	return (util.Flag)(b).HasAll(util.Flag(NullableFlag))
+	return util.Flag(b).HasAll(util.Flag(NullableFlag))
 }
 
 // SetIsNullable sets NullableFlag
@@ -191,7 +191,7 @@ func (b *ColumnFlagType) UnsetIsNullable() {
 
 // IsUnsigned shows whether UnsignedFlag is set
 func (b ColumnFlagType) IsUnsigned() bool {
-	return (util.Flag)(b).HasAll(util.Flag(UnsignedFlag))
+	return util.Flag(b).HasAll(util.Flag(UnsignedFlag))
 }
 
 // SetIsUnsigned sets UnsignedFlag
@@ -286,9 +286,18 @@ type RedoRowChangedEvent struct {
 
 // RedoDDLEvent represents DDL event used in redo log persistent
 type RedoDDLEvent struct {
-	DDL       *DDLEvent `msg:"ddl"`
-	Type      byte      `msg:"type"`
-	TableName TableName `msg:"table-name"`
+	DDL       *DDLEvent     `msg:"ddl"`
+	Type      byte          `msg:"type"`
+	TableName TableName     `msg:"table-name"`
+	Columns   []*ColumnInfo `msg:"columns"`
+}
+
+// ColumnInfo is for column meta in DDL event
+type ColumnInfo struct {
+	Name               string `msg:"name"`
+	OriginDefaultValue any    `msg:"origin_default"`
+	Type               byte   `msg:"type"`
+	Version            uint64 `msg:"version"`
 }
 
 // ToRedoLog converts row changed event to redo log
@@ -314,8 +323,20 @@ func (r *RowChangedEvent) ToRedoLog() *RedoLog {
 
 // ToRedoLog converts ddl event to redo log
 func (d *DDLEvent) ToRedoLog() *RedoLog {
+	var columns []*ColumnInfo
+	if d.TableInfo != nil && d.TableInfo.TableInfo != nil {
+		columns = make([]*ColumnInfo, 0, len(d.TableInfo.Columns))
+		for _, col := range d.TableInfo.Columns {
+			columns = append(columns, &ColumnInfo{
+				Name:               col.Name.String(),
+				OriginDefaultValue: col.GetOriginDefaultValue(),
+				Type:               col.GetType(),
+				Version:            col.Version,
+			})
+		}
+	}
 	return &RedoLog{
-		RedoDDL: RedoDDLEvent{DDL: d},
+		RedoDDL: RedoDDLEvent{DDL: d, Columns: columns},
 		Type:    RedoLogTypeDDL,
 	}
 }
@@ -1193,7 +1214,7 @@ func trySplitAndSortUpdateEvent(
 	split := false
 	for _, e := range events {
 		if e == nil {
-			log.Warn("skip emit nil event", zap.Any("event", e))
+			log.Warn("skip emit nil event")
 			continue
 		}
 

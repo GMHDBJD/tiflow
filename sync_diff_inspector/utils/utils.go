@@ -30,8 +30,12 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
+	dmlog "github.com/pingcap/tiflow/dm/pkg/log"
 	"github.com/pingcap/tiflow/sync_diff_inspector/chunk"
 	"go.uber.org/zap"
 )
@@ -152,7 +156,7 @@ func GetColumnsFromIndex(index *model.IndexInfo, tableInfo *model.TableInfo) []*
 //
 //	e.g. SELECT /*!40001 SQL_NO_CACHE */ `a`, `b` FROM `schema`.`table` WHERE %s ORDER BY `a`.
 func GetTableRowsQueryFormat(schema, table string, tableInfo *model.TableInfo, collation string) (string, []*model.ColumnInfo) {
-	orderKeys, orderKeyCols := dbutil.SelectUniqueOrderKey(tableInfo)
+	_, orderByCols := dbutil.SelectUniqueOrderKey(tableInfo)
 
 	columnNames := make([]string, 0, len(tableInfo.Columns))
 	for _, col := range tableInfo.Columns {
@@ -170,19 +174,12 @@ func GetTableRowsQueryFormat(schema, table string, tableInfo *model.TableInfo, c
 		}
 		columnNames = append(columnNames, name)
 	}
+
 	columns := strings.Join(columnNames, ", ")
-	if collation != "" {
-		collation = fmt.Sprintf(" COLLATE '%s'", collation)
-	}
+	query := fmt.Sprintf("SELECT /*!40001 SQL_NO_CACHE */ %s FROM %s WHERE %%s ORDER BY %s",
+		columns, dbutil.TableName(schema, table), BuildOrderByClause(orderByCols, collation))
 
-	for i, key := range orderKeys {
-		orderKeys[i] = dbutil.ColumnName(key)
-	}
-
-	query := fmt.Sprintf("SELECT /*!40001 SQL_NO_CACHE */ %s FROM %s WHERE %%s ORDER BY %s%s",
-		columns, dbutil.TableName(schema, table), strings.Join(orderKeys, ","), collation)
-
-	return query, orderKeyCols
+	return query, orderByCols
 }
 
 // escapeString escapes special characters in the given string
@@ -294,7 +291,11 @@ func GenerateReplaceDMLWithAnnotation(source, target map[string]*dbutil.ColumnDa
 	diffTable.SetBorder(false)
 	diffTable.Render()
 
-	return fmt.Sprintf("/*\n%s*/\nREPLACE INTO %s(%s) VALUES (%s);", tableString.String(), dbutil.TableName(schema, table.Name.O), strings.Join(sqlColNames, ","), strings.Join(sqlValues, ","))
+	// Remove closing delimiters first so overlapping patterns such as /*/ cannot
+	// recreate a closing delimiter when opening delimiters are replaced.
+	annotation := strings.ReplaceAll(tableString.String(), "*/", "* /")
+	annotation = strings.ReplaceAll(annotation, "/*", "/ *")
+	return fmt.Sprintf("/*\n%s*/\nREPLACE INTO %s(%s) VALUES (%s);", annotation, dbutil.TableName(schema, table.Name.O), strings.Join(sqlColNames, ","), strings.Join(sqlValues, ","))
 }
 
 // GenerateDeleteDML returns the delete SQL for the specific row.
@@ -606,19 +607,30 @@ func NeedQuotes(tp byte) bool {
 	return !(dbutil.IsNumberType(tp) || dbutil.IsFloatType(tp))
 }
 
-// CompareData compare two row datas.
-// equal = true: map1 = map2
+// CompareData compares two rows of data.
+// equal = true: map1 = map2.
 // equal = false:
-//  1. cmp = 0: map1 and map2 have the same orderkeycolumns, but other columns are in difference.
-//  2. cmp = -1: map1 < map2 (by comparing the orderkeycolumns)
-//  3. cmp = 1: map1 > map2
-func CompareData(map1, map2 map[string]*dbutil.ColumnData, orderKeyCols, columns []*model.ColumnInfo) (equal bool, cmp int32, err error) {
+//  1. cmp = 0: map1 and map2 have identical order key columns, but other columns differ.
+//  2. cmp = -1: map1 is less than map2 (based on order key columns).
+//  3. cmp = 1: map1 is greater than map2 (based on order key columns).
+//
+// If a case-insensitive collation is specified in the row iterator,
+// the cmp comparison should also be performed in a case-insensitive manner.
+func CompareData(map1, map2 map[string]*dbutil.ColumnData, orderKeyCols, columns []*model.ColumnInfo, collation string) (equal bool, cmp int, err error) {
 	var (
 		data1, data2 *dbutil.ColumnData
 		str1, str2   string
 		key          string
 		ok           bool
 	)
+
+	if collation == "" {
+		collation = "utf8mb4_bin"
+	}
+	collator := collate.GetCollator(collation)
+
+	// For string comparison, ctx is not used, so just create a dummy context.
+	dummyCtx := types.Context{}
 
 	equal = true
 
@@ -628,11 +640,11 @@ func CompareData(map1, map2 map[string]*dbutil.ColumnData, orderKeyCols, columns
 		}
 
 		if cmp == 0 {
-			log.Warn("find different row", zap.String("column", key), zap.String("row1", rowToString(map1)), zap.String("row2", rowToString(map2)))
+			log.Warn("find different row", zap.String("column", key), dmlog.ZapRedact(zap.String("row1", rowToString(map1))), dmlog.ZapRedact(zap.String("row2", rowToString(map2))))
 		} else if cmp > 0 {
-			log.Warn("target had superfluous data", zap.String("row", rowToString(map2)))
+			log.Warn("target had superfluous data", dmlog.ZapRedact(zap.String("row", rowToString(map2))))
 		} else {
-			log.Warn("target lack data", zap.String("row", rowToString(map1)))
+			log.Warn("target lack data", dmlog.ZapRedact(zap.String("row", rowToString(map1))))
 		}
 	}()
 
@@ -704,17 +716,15 @@ func CompareData(map1, map2 map[string]*dbutil.ColumnData, orderKeyCols, columns
 		}
 
 		if NeedQuotes(col.FieldType.GetType()) {
-			strData1 := string(data1.Data)
-			strData2 := string(data2.Data)
-
-			if len(strData1) == len(strData2) && strData1 == strData2 {
-				continue
+			strData1 := types.NewCollationStringDatum(string(data1.Data), collation)
+			strData2 := types.NewCollationStringDatum(string(data2.Data), collation)
+			cmp, err = strData1.Compare(dummyCtx, &strData2, collator)
+			if err != nil {
+				return false, 0, errors.Trace(err)
 			}
 
-			if strData1 < strData2 {
-				cmp = -1
-			} else {
-				cmp = 1
+			if cmp == 0 {
+				continue
 			}
 			break
 		} else if data1.IsNull || data2.IsNull {
@@ -813,7 +823,7 @@ func GetApproximateMidBySize(ctx context.Context, db *sql.DB, schema, table stri
 		limitRange,
 		strings.Join(columnNames, ", "),
 		count/2)
-	log.Debug("get mid by size", zap.String("sql", query), zap.Reflect("args", args))
+	log.Debug("get mid by size", dmlog.ZapRedact(zap.String("sql", query)), dmlog.ZapRedact(zap.Reflect("args", args)))
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -870,7 +880,8 @@ func GetCountAndMD5Checksum(
 	*/
 	columnNames := make([]string, 0, len(tbInfo.Columns))
 	columnIsNull := make([]string, 0, len(tbInfo.Columns))
-	log.Debug("table columns", zap.Any("columns", tbInfo.Columns))
+	// ColumnInfo can contain default values, generated expressions, and enum/set literals.
+	log.Debug("table columns", dmlog.ZapRedact(zap.Reflect("columns", tbInfo.Columns)))
 	for _, col := range tbInfo.Columns {
 		if col.Hidden {
 			continue
@@ -896,25 +907,30 @@ func GetCountAndMD5Checksum(
 		dbutil.TableName(schemaName, tableName),
 		limitRange,
 	)
-	log.Debug("count and checksum", zap.String("sql", query), zap.Reflect("args", args))
+	// limitRange can contain configured SQL literals, so mask query text as well as arguments.
+	log.Debug("count and checksum", dmlog.ZapRedact(zap.String("sql", query)), dmlog.ZapRedact(zap.Reflect("args", args)))
 
 	var count sql.NullInt64
 	var checksum uint64
 	err := db.QueryRowContext(ctx, query, args...).Scan(&count, &checksum)
 	if err != nil {
-		log.Warn("execute checksum query fail", zap.String("query", query), zap.Reflect("args", args), zap.Error(err))
+		log.Warn("execute checksum query fail", dmlog.ZapRedact(zap.String("query", query)), dmlog.ZapRedact(zap.Reflect("args", args)), dmlog.ZapRedact(zap.Error(err)))
 		return -1, 0, errors.Trace(err)
 	}
 	if !count.Valid {
 		// if don't have any data, the checksum will be `NULL`
-		log.Warn("get empty count", zap.String("sql", query), zap.Reflect("args", args))
+		log.Warn("get empty count", dmlog.ZapRedact(zap.String("sql", query)), dmlog.ZapRedact(zap.Reflect("args", args)))
 		return 0, 0, nil
 	}
 	return count.Int64, checksum, nil
 }
 
 // GetRandomValues returns some random values. Different from /pkg/dbutil.GetRandomValues, it returns multi-columns at the same time.
-func GetRandomValues(ctx context.Context, db *sql.DB, schema, table string, columns []*model.ColumnInfo, num int, limitRange string, limitArgs []interface{}, collation string) ([][]string, error) {
+func GetRandomValues(
+	ctx context.Context,
+	db *sql.DB, schema, table string, columns []*model.ColumnInfo,
+	num int, limitRange string, limitArgs []any, collation string,
+) ([][]string, error) {
 	/*
 		example: there is one index consists of `id`, `a`, `b`.
 		mysql> SELECT `id`, `a`, `b` FROM (SELECT `id`, `a`, `b`, rand() rand_value FROM `test`.`test`  WHERE `id` COLLATE "latin1_bin" > 0 AND `id` COLLATE "latin1_bin" < 100 ORDER BY rand_value LIMIT 5) rand_tmp ORDER BY `id` COLLATE "latin1_bin";
@@ -931,18 +947,14 @@ func GetRandomValues(ctx context.Context, db *sql.DB, schema, table string, colu
 		limitRange = "TRUE"
 	}
 
-	if collation != "" {
-		collation = fmt.Sprintf(" COLLATE '%s'", collation)
-	}
-
 	columnNames := make([]string, 0, len(columns))
 	for _, col := range columns {
 		columnNames = append(columnNames, dbutil.ColumnName(col.Name.O))
 	}
 
-	query := fmt.Sprintf("SELECT %[1]s FROM (SELECT %[1]s, rand() rand_value FROM %[2]s WHERE %[3]s ORDER BY rand_value LIMIT %[4]d)rand_tmp ORDER BY %[1]s%[5]s",
-		strings.Join(columnNames, ", "), dbutil.TableName(schema, table), limitRange, num, collation)
-	log.Debug("get random values", zap.String("sql", query), zap.Reflect("args", limitArgs))
+	query := fmt.Sprintf("SELECT %[1]s FROM (SELECT %[1]s, rand() rand_value FROM %[2]s WHERE %[3]s ORDER BY rand_value LIMIT %[4]d)rand_tmp ORDER BY %[5]s",
+		strings.Join(columnNames, ", "), dbutil.TableName(schema, table), limitRange, num, BuildOrderByClause(columns, collation))
+	log.Debug("get random values", dmlog.ZapRedact(zap.String("sql", query)), dmlog.ZapRedact(zap.Reflect("args", limitArgs)))
 
 	rows, err := db.QueryContext(ctx, query, limitArgs...)
 	if err != nil {
@@ -1077,12 +1089,12 @@ func GetSelectivity(ctx context.Context, db *sql.DB, schemaName, tableName, colu
 	args := []interface{}{}
 	err := db.QueryRowContext(ctx, query, args...).Scan(&selectivity)
 	if err != nil {
-		log.Warn("execute get selectivity query fail", zap.String("query", query))
+		log.Warn("execute get selectivity query fail", dmlog.ZapRedact(zap.String("query", query)))
 		return 0.0, errors.Trace(err)
 	}
 	if !selectivity.Valid {
 		// if don't have any data, the checksum will be `NULL`
-		log.Warn("get empty count or checksum", zap.String("sql", query))
+		log.Warn("get empty count or checksum", dmlog.ZapRedact(zap.String("sql", query)))
 		return 0.0, nil
 	}
 	return selectivity.Float64, nil
@@ -1168,4 +1180,18 @@ func GetColumnNames(columns []*model.ColumnInfo) []pmodel.CIStr {
 		columnNames = append(columnNames, c.Name)
 	}
 	return columnNames
+}
+
+// BuildOrderByClause build order by clause by giving columns and collation
+func BuildOrderByClause(cols []*model.ColumnInfo, collation string) string {
+	orderByFields := make([]string, len(cols))
+	for i, ordreByCol := range cols {
+		column_name := dbutil.ColumnName(ordreByCol.Name.O)
+		if collation != "" && cols[i].FieldType.GetCharset() != charset.CharsetBin {
+			column_name = fmt.Sprintf("%s COLLATE '%s'", column_name, collation)
+		}
+		orderByFields[i] = column_name
+	}
+
+	return strings.Join(orderByFields, ",")
 }

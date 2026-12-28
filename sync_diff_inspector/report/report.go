@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
+	dmlog "github.com/pingcap/tiflow/dm/pkg/log"
 	"github.com/pingcap/tiflow/sync_diff_inspector/chunk"
 	"github.com/pingcap/tiflow/sync_diff_inspector/config"
 	"github.com/pingcap/tiflow/sync_diff_inspector/source/common"
@@ -105,6 +106,7 @@ func (r *Report) LoadReport(reportInfo *Report) {
 			r.TableResults[schema][table] = result
 		}
 	}
+	r.refreshResult()
 }
 
 func (r *Report) getSortedTables() [][]string {
@@ -162,7 +164,7 @@ func (r *Report) CalculateTotalSize(ctx context.Context, db *sql.DB) {
 		for table := range tableMap {
 			size, err := utils.GetTableSize(ctx, db, schema, table)
 			if size == 0 || err != nil {
-				log.Warn("fail to get the correct size of table, if you want to get the correct size, please analyze the corresponding tables", zap.String("table", dbutil.TableName(schema, table)), zap.Error(err))
+				log.Warn("fail to get the correct size of table, if you want to get the correct size, please analyze the corresponding tables", zap.String("table", dbutil.TableName(schema, table)), dmlog.ZapRedact(zap.Error(err)))
 			} else {
 				r.TotalSize += size
 			}
@@ -274,7 +276,7 @@ func (r *Report) Print(w io.Writer) error {
 		for schema, tableMap := range r.TableResults {
 			for table, result := range tableMap {
 				if result.MeetError != nil {
-					summary.WriteString(fmt.Sprintf("%s error occurred in %s\n", result.MeetError.Error(), dbutil.TableName(schema, table)))
+					summary.WriteString(fmt.Sprintf("%s error occurred in %s\n", utils.DiagnosticError(result.MeetError), dbutil.TableName(schema, table)))
 				}
 			}
 		}
@@ -369,6 +371,21 @@ func (r *Report) SetTableMeetError(schema, table string, err error) {
 	r.Result = Error
 }
 
+// ClearTableMeetError resets any previous error for the given table and recomputes
+// the aggregate report result.
+func (r *Report) ClearTableMeetError(schema, table string) {
+	r.Lock()
+	defer r.Unlock()
+	if _, ok := r.TableResults[schema]; !ok {
+		return
+	}
+	if _, ok := r.TableResults[schema][table]; !ok {
+		return
+	}
+	r.TableResults[schema][table].MeetError = nil
+	r.refreshResultLocked()
+}
+
 // GetSnapshot get the snapshot of the current state of the report, then we can restart the
 // sync-diff and get the correct report state.
 func (r *Report) GetSnapshot(chunkID *chunk.CID, schema, table string) (*Report, error) {
@@ -419,4 +436,25 @@ func (r *Report) GetSnapshot(chunkID *chunk.CID, schema, table string) (*Report,
 
 		task: task,
 	}, nil
+}
+
+func (r *Report) refreshResult() {
+	r.Lock()
+	defer r.Unlock()
+	r.refreshResultLocked()
+}
+
+func (r *Report) refreshResultLocked() {
+	r.Result = Pass
+	for _, tableMap := range r.TableResults {
+		for _, result := range tableMap {
+			if result.MeetError != nil {
+				r.Result = Error
+				return
+			}
+			if (!result.StructEqual || !result.DataEqual) && common.AllTableExist(result.TableLack) {
+				r.Result = Fail
+			}
+		}
+	}
 }

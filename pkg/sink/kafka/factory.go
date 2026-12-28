@@ -57,22 +57,18 @@ type SyncProducer interface {
 	// SendMessages will return an error.
 	SendMessages(ctx context.Context, topic string, partitionNum int32, message *common.Message) error
 
-	// HeartbeatBrokers sends heartbeat to all brokers to keep the connection alive.
-	HeartbeatBrokers()
-
-	// Close shuts down the producer; you must call this function before a producer
-	// object passes out of scope, as it may otherwise leak memory.
-	// You must call this before calling Close on the underlying client.
+	// Close shuts down the producer and releases the client owned by this wrapper.
+	// You must call this function before the producer passes out of scope, as it
+	// may otherwise leak memory.
 	Close()
 }
 
 // AsyncProducer is the kafka async producer
 type AsyncProducer interface {
-	// Close shuts down the producer and waits for any buffered messages to be
-	// flushed. You must call this function before a producer object passes out of
+	// Close shuts down the producer and releases the client owned by this
+	// wrapper. You must call this function before the producer passes out of
 	// scope, as it may otherwise leak memory. You must call this before process
-	// shutting down, or you may lose messages. You must call this before calling
-	// Close on the underlying client.
+	// shutting down, or you may lose messages.
 	Close()
 
 	// AsyncSend is the input channel for the user to write messages to that they
@@ -86,11 +82,9 @@ type AsyncProducer interface {
 }
 
 type saramaSyncProducer struct {
-	id                    model.ChangeFeedID
-	producer              sarama.SyncProducer
-	client                sarama.Client
-	keepConnAliveInterval time.Duration
-	lastHeartbeatTime     time.Time // used to check if we need to send heartbeat
+	id       model.ChangeFeedID
+	producer sarama.SyncProducer
+	client   sarama.Client
 }
 
 func (p *saramaSyncProducer) SendMessage(
@@ -121,18 +115,6 @@ func (p *saramaSyncProducer) SendMessages(_ context.Context, topic string, parti
 	return cerror.WrapError(cerror.ErrKafkaSendMessage, err)
 }
 
-func (p *saramaSyncProducer) HeartbeatBrokers() {
-	// We only send heartbeat to brokers when the last heartbeat time is
-	// older than the keep connection alive interval, to avoid sending heartbeat
-	// too frequently.
-	// This function will be called periodically in DDLSink.WriteCheckpointTs.
-	if time.Since(p.lastHeartbeatTime) < p.keepConnAliveInterval {
-		return
-	}
-	p.lastHeartbeatTime = time.Now()
-	KeepConnAlive(p.client)
-}
-
 func (p *saramaSyncProducer) Close() {
 	start := time.Now()
 	err := p.producer.Close()
@@ -148,14 +130,28 @@ func (p *saramaSyncProducer) Close() {
 			zap.String("changefeed", p.id.ID),
 			zap.Duration("duration", time.Since(start)))
 	}
+
+	start = time.Now()
+	err = p.client.Close()
+	if err != nil && err != sarama.ErrClosedClient {
+		log.Error("Close Kafka DDL producer client with error",
+			zap.String("namespace", p.id.Namespace),
+			zap.String("changefeed", p.id.ID),
+			zap.Duration("duration", time.Since(start)),
+			zap.Error(err))
+	} else {
+		log.Info("Kafka DDL producer client closed",
+			zap.String("namespace", p.id.Namespace),
+			zap.String("changefeed", p.id.ID),
+			zap.Duration("duration", time.Since(start)))
+	}
 }
 
 type saramaAsyncProducer struct {
-	client                sarama.Client
-	producer              sarama.AsyncProducer
-	changefeedID          model.ChangeFeedID
-	keepConnAliveInterval time.Duration
-	failpointCh           chan error
+	client       sarama.Client
+	producer     sarama.AsyncProducer
+	changefeedID model.ChangeFeedID
+	failpointCh  chan error
 }
 
 func (p *saramaAsyncProducer) Close() {
@@ -211,8 +207,6 @@ func (p *saramaAsyncProducer) Close() {
 func (p *saramaAsyncProducer) AsyncRunCallback(
 	ctx context.Context,
 ) error {
-	ticker := time.NewTicker(p.keepConnAliveInterval)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -233,8 +227,6 @@ func (p *saramaAsyncProducer) AsyncRunCallback(
 					callback()
 				}
 			}
-		case <-ticker.C:
-			p.heartbeatBrokers()
 		case err := <-p.producer.Errors():
 			// We should not wrap a nil pointer if the pointer
 			// is of a subtype of `error` because Go would store the type info
@@ -265,9 +257,4 @@ func (p *saramaAsyncProducer) AsyncSend(ctx context.Context, topic string, parti
 	case p.producer.Input() <- msg:
 	}
 	return nil
-}
-
-// heartbeatBrokers sends heartbeat to all brokers to keep the connection alive.
-func (p *saramaAsyncProducer) heartbeatBrokers() {
-	KeepConnAlive(p.client)
 }

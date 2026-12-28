@@ -80,6 +80,7 @@ type DDLWorker struct {
 	charsetAndDefaultCollation map[string]string
 	idAndCollationMap          map[int]string
 	baList                     *filter.Filter
+	foreignKeyChecksEnabled    bool
 
 	getTableInfo            func(tctx *tcontext.Context, sourceTable, targetTable *filter.Table) (*model.TableInfo, error)
 	getDBInfoFromDownstream func(tctx *tcontext.Context, sourceTable, targetTable *filter.Table) (*model.DBInfo, error)
@@ -109,6 +110,7 @@ func NewDDLWorker(pLogger *log.Logger, syncer *Syncer) *DDLWorker {
 		charsetAndDefaultCollation: syncer.charsetAndDefaultCollation,
 		idAndCollationMap:          syncer.idAndCollationMap,
 		baList:                     syncer.baList,
+		foreignKeyChecksEnabled:    config.IsForeignKeyChecksEnabled(syncer.cfg.To.Session),
 		recordSkipSQLsLocation:     syncer.recordSkipSQLsLocation,
 		trackDDL:                   syncer.trackDDL,
 		saveTablePoint:             syncer.saveTablePoint,
@@ -949,7 +951,34 @@ func (ddl *Optimist) handleDDL(qec *queryEventContext) error {
 	return nil
 }
 
+type startTxnOptionRemover struct{}
+
+func (startTxnOptionRemover) Enter(node ast.Node) bool {
+	stmt, ok := node.(*ast.CreateTableStmt)
+	if !ok {
+		return true
+	}
+
+	options := stmt.Options[:0]
+	for _, option := range stmt.Options {
+		if option.Tp != ast.TableOptionStartTransaction {
+			options = append(options, option)
+		}
+	}
+	stmt.Options = options
+	return true
+}
+
+func (startTxnOptionRemover) Leave(ast.Node) bool {
+	return true
+}
+
 func parseOneStmt(qec *queryEventContext) (stmt ast.StmtNode, err error) {
+	qec.p.SetParserConfig(parser.ParserConfig{
+		EnableWindowFunction:         true,
+		EnableStrictDoubleTypeCheck:  true,
+		EnableUnsupportedMySQLSyntax: true,
+	})
 	// We use Parse not ParseOneStmt here, because sometimes we got a commented out ddl which can't be parsed
 	// by ParseOneStmt(it's a limitation of tidb parser.)
 	qec.tctx.L().Info("parse ddl", zap.String("event", "query"), zap.Stringer("query event context", qec))
@@ -962,6 +991,7 @@ func parseOneStmt(qec *queryEventContext) (stmt ast.StmtNode, err error) {
 	if len(stmts) == 0 {
 		return nil, nil
 	}
+	ast.Walk(stmts[0], &startTxnOptionRemover{})
 	return stmts[0], nil
 }
 
@@ -1295,6 +1325,9 @@ func (ddl *DDLWorker) genDDLInfo(qec *queryEventContext, sql string) (*ddlInfo, 
 	if err != nil {
 		return nil, terror.Annotatef(terror.ErrSyncerUnitParseStmt.New(err.Error()), "ddl %s", sql)
 	}
+	if err := ddl.rejectForeignKeyDDL(stmt); err != nil {
+		return nil, err
+	}
 	// get another stmt, one for representing original ddl, one for letting other function modify it.
 	stmt2, _ := qec.p.ParseOneStmt(sql, "", "")
 
@@ -1325,6 +1358,27 @@ func (ddl *DDLWorker) genDDLInfo(qec *queryEventContext, sql string) (*ddlInfo, 
 	routedDDL, err := parserpkg.RenameDDLTable(ddlInfo.stmtCache, ddlInfo.targetTables)
 	ddlInfo.routedDDL = routedDDL
 	return ddlInfo, err
+}
+
+func (ddl *DDLWorker) rejectForeignKeyDDL(stmt ast.StmtNode) error {
+	if !ddl.foreignKeyChecksEnabled {
+		return nil
+	}
+	switch node := stmt.(type) {
+	case *ast.CreateTableStmt:
+		for _, constraint := range node.Constraints {
+			if constraint.Tp == ast.ConstraintForeignKey {
+				return terror.ErrSyncerUnsupportedStmt.Generate("CREATE TABLE with FOREIGN KEY", "foreign_key_checks=1")
+			}
+		}
+	case *ast.AlterTableStmt:
+		for _, spec := range node.Specs {
+			if spec.Tp == ast.AlterTableAddConstraint && spec.Constraint != nil && spec.Constraint.Tp == ast.ConstraintForeignKey {
+				return terror.ErrSyncerUnsupportedStmt.Generate("ALTER TABLE ADD FOREIGN KEY", "foreign_key_checks=1")
+			}
+		}
+	}
+	return nil
 }
 
 func (ddl *Pessimist) dropSchemaInSharding(tctx *tcontext.Context, sourceSchema string) error {

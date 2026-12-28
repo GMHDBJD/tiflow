@@ -23,10 +23,12 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"strconv"
+	"strings"
 
 	ginmiddleware "github.com/deepmap/oapi-codegen/pkg/gin-middleware"
 	"github.com/gin-gonic/gin"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
 	"github.com/pingcap/tiflow/dm/config"
 	"github.com/pingcap/tiflow/dm/master/workerrpc"
@@ -35,6 +37,7 @@ import (
 	"github.com/pingcap/tiflow/dm/pkg/conn"
 	"github.com/pingcap/tiflow/dm/pkg/ha"
 	"github.com/pingcap/tiflow/dm/pkg/log"
+	"github.com/pingcap/tiflow/dm/pkg/redact"
 	"github.com/pingcap/tiflow/dm/pkg/terror"
 	"go.uber.org/zap"
 )
@@ -78,7 +81,7 @@ func (s *Server) reverseRequestToLeaderMW(tlsCfg *tls.Config) gin.HandlerFunc {
 				transport.TLSClientConfig = tlsCfg
 				simpleProxy.Transport = transport
 			}
-			log.L().Info("reverse request to leader", zap.String("Request URL", c.Request.URL.String()), zap.String("leader", leaderOpenAPIAddr), zap.Bool("hasTLS", tlsCfg != nil))
+			log.L().Info("reverse request to leader", zap.String("Request URL", c.Request.URL.EscapedPath()), zap.String("leader", leaderOpenAPIAddr), zap.Bool("hasTLS", tlsCfg != nil))
 			simpleProxy.ServeHTTP(c.Writer, c.Request)
 			c.Abort()
 		}
@@ -391,7 +394,7 @@ func (s *Server) DMAPIGetSourceTableList(c *gin.Context, sourceName string, sche
 		return
 	}
 	defer baseDB.Close()
-	tableList, err := dbutil.GetTables(c.Request.Context(), baseDB.DB, schemaName)
+	tableList, err := conn.GetTables(c.Request.Context(), baseDB.DB, schemaName)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -460,6 +463,8 @@ func (s *Server) DMAPICreateTask(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
+	res.CheckResult = redact.Text(res.CheckResult)
+	res.Task = *redactOpenAPITaskDataDir(&res.Task)
 	c.IndentedJSON(http.StatusCreated, res)
 }
 
@@ -475,6 +480,8 @@ func (s *Server) DMAPIUpdateTask(c *gin.Context, taskName string) {
 		_ = c.Error(err)
 		return
 	}
+	res.CheckResult = redact.Text(res.CheckResult)
+	res.Task = *redactOpenAPITaskDataDir(&res.Task)
 	c.IndentedJSON(http.StatusOK, res)
 }
 
@@ -485,7 +492,8 @@ func (s *Server) DMAPIDeleteTask(c *gin.Context, taskName string, params openapi
 	if params.Force != nil && *params.Force {
 		force = *params.Force
 	}
-	if err := s.deleteTask(ctx, taskName, force); err != nil {
+	keepMeta := params.KeepMeta != nil && *params.KeepMeta
+	if err := s.deleteTask(ctx, taskName, force, keepMeta); err != nil {
 		_ = c.Error(err)
 		return
 	}
@@ -504,7 +512,20 @@ func (s *Server) DMAPIGetTask(c *gin.Context, taskName string, params openapi.DM
 		_ = c.Error(err)
 		return
 	}
-	c.IndentedJSON(http.StatusOK, task)
+	c.IndentedJSON(http.StatusOK, redactOpenAPITaskDataDir(task))
+}
+
+func redactOpenAPITaskDataDir(task *openapi.Task) *openapi.Task {
+	if task == nil || task.SourceConfig.FullMigrateConf == nil || task.SourceConfig.FullMigrateConf.DataDir == nil {
+		return task
+	}
+	result := *task
+	result.SourceConfig = task.SourceConfig
+	fullMigrateConf := *task.SourceConfig.FullMigrateConf
+	dataDir := objstore.RedactURL(*fullMigrateConf.DataDir)
+	fullMigrateConf.DataDir = &dataDir
+	result.SourceConfig.FullMigrateConf = &fullMigrateConf
+	return &result
 }
 
 // DMAPIGetTaskStatus url is:(GET /api/v1/tasks/{task-name}/status).
@@ -527,6 +548,10 @@ func (s *Server) DMAPIGetTaskList(c *gin.Context, params openapi.DMAPIGetTaskLis
 	if err != nil {
 		_ = c.Error(err)
 		return
+	}
+	for i := range taskList {
+		task := redactOpenAPITaskDataDir(&taskList[i])
+		taskList[i] = *task
 	}
 	resp := openapi.GetTaskListResponse{Total: len(taskList), Data: taskList}
 	c.IndentedJSON(http.StatusOK, resp)
@@ -734,6 +759,59 @@ func (s *Server) DMAPIDeleteTableStructure(c *gin.Context, taskName string, sour
 	c.Status(http.StatusNoContent)
 }
 
+func newOperateWorkerSchemaRequest(
+	taskName, sourceName, schemaName, tableName string,
+	req openapi.OperateTaskTableStructureRequest,
+) (*pb.OperateWorkerSchemaRequest, error) {
+	opReq := &pb.OperateWorkerSchemaRequest{
+		Op:       pb.SchemaOp_SetSchema,
+		Task:     taskName,
+		Source:   sourceName,
+		Database: schemaName,
+		Table:    tableName,
+		Sync:     true,
+		Flush:    true,
+	}
+	schemaSource := openapi.OperateTaskTableStructureRequestSchemaSourceSql
+	if req.SchemaSource != nil {
+		schemaSource = *req.SchemaSource
+	}
+	switch schemaSource {
+	case openapi.OperateTaskTableStructureRequestSchemaSourceSql:
+		if req.SqlContent == nil || strings.TrimSpace(*req.SqlContent) == "" {
+			return nil, terror.ErrOpenAPICommonError.New(
+				"`sql_content` must be provided and non-empty when `schema_source` is `sql`",
+			)
+		}
+		opReq.Schema = *req.SqlContent
+	case openapi.OperateTaskTableStructureRequestSchemaSourceUpstream:
+		if req.SqlContent != nil {
+			return nil, terror.ErrOpenAPICommonError.New(
+				"`sql_content` must be omitted when `schema_source` is `upstream`",
+			)
+		}
+		opReq.FromSource = true
+	case openapi.OperateTaskTableStructureRequestSchemaSourceDownstream:
+		if req.SqlContent != nil {
+			return nil, terror.ErrOpenAPICommonError.New(
+				"`sql_content` must be omitted when `schema_source` is `downstream`",
+			)
+		}
+		opReq.FromTarget = true
+	default:
+		return nil, terror.ErrOpenAPICommonError.New(
+			"`schema_source` must be one of `sql`, `upstream`, or `downstream`",
+		)
+	}
+	if req.Sync != nil {
+		opReq.Sync = *req.Sync
+	}
+	if req.Flush != nil {
+		opReq.Flush = *req.Flush
+	}
+	return opReq, nil
+}
+
 // DMAPIOperateTableStructure operate task source table structure url is: (PUT /api/v1/tasks/{task-name}/sources/{source-name}/schemas/{schema-name}/{table-name}).
 func (s *Server) DMAPIOperateTableStructure(c *gin.Context, taskName string, sourceName string, schemaName string, tableName string) {
 	var req openapi.OperateTaskTableStructureRequest
@@ -741,26 +819,15 @@ func (s *Server) DMAPIOperateTableStructure(c *gin.Context, taskName string, sou
 		_ = c.Error(err)
 		return
 	}
+	opReq, err := newOperateWorkerSchemaRequest(taskName, sourceName, schemaName, tableName, req)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
 	worker := s.scheduler.GetWorkerBySource(sourceName)
 	if worker == nil {
 		_ = c.Error(terror.ErrWorkerNoStart)
 		return
-	}
-	opReq := &pb.OperateWorkerSchemaRequest{
-		Op:       pb.SchemaOp_SetSchema,
-		Task:     taskName,
-		Source:   sourceName,
-		Database: schemaName,
-		Table:    tableName,
-		Schema:   req.SqlContent,
-		Sync:     *req.Sync,
-		Flush:    *req.Flush,
-	}
-	if req.Sync != nil {
-		opReq.Sync = *req.Sync
-	}
-	if req.Flush != nil {
-		opReq.Flush = *req.Flush
 	}
 	workerReq := workerrpc.Request{Type: workerrpc.CmdOperateSchema, OperateSchema: opReq}
 	newCtx := c.Request.Context()
@@ -791,6 +858,7 @@ func (s *Server) DMAPIConvertTask(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
+	*task = *redactOpenAPITaskDataDir(task)
 	c.IndentedJSON(http.StatusOK, openapi.ConverterTaskResponse{Task: *task, TaskConfigFile: taskCfg.String()})
 }
 
@@ -814,7 +882,7 @@ func (s *Server) DMAPIImportTaskTemplate(c *gin.Context) {
 				ErrorMsg string `json:"error_msg"`
 				TaskName string `json:"task_name"`
 			}{
-				ErrorMsg: err.Error(),
+				ErrorMsg: redact.Text(err.Error()),
 				TaskName: task.Name,
 			})
 		} else {
@@ -846,7 +914,7 @@ func (s *Server) DMAPICreateTaskTemplate(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
-	c.IndentedJSON(http.StatusCreated, task)
+	c.IndentedJSON(http.StatusCreated, redactOpenAPITaskDataDir(task))
 }
 
 // DMAPIGetTaskTemplateList get task_config_template list url is: (GET /api/v1/tasks/templates).
@@ -858,7 +926,7 @@ func (s *Server) DMAPIGetTaskTemplateList(c *gin.Context) {
 	}
 	taskList := make([]openapi.Task, len(TaskConfigList))
 	for i, TaskConfig := range TaskConfigList {
-		taskList[i] = *TaskConfig
+		taskList[i] = *redactOpenAPITaskDataDir(TaskConfig)
 	}
 	resp := openapi.GetTaskListResponse{Total: len(TaskConfigList), Data: taskList}
 	c.IndentedJSON(http.StatusOK, resp)
@@ -884,7 +952,7 @@ func (s *Server) DMAPIGetTaskTemplate(c *gin.Context, taskName string) {
 		_ = c.Error(terror.ErrOpenAPITaskConfigNotExist.Generate(taskName))
 		return
 	}
-	c.IndentedJSON(http.StatusOK, task)
+	c.IndentedJSON(http.StatusOK, redactOpenAPITaskDataDir(task))
 }
 
 // DMAPUpdateTaskTemplate update task_config_template url is: (PUT /api/v1/tasks/templates/{task-name}).
@@ -908,7 +976,7 @@ func (s *Server) DMAPUpdateTaskTemplate(c *gin.Context, taskName string) {
 		_ = c.Error(err)
 		return
 	}
-	c.IndentedJSON(http.StatusOK, task)
+	c.IndentedJSON(http.StatusOK, redactOpenAPITaskDataDir(task))
 }
 
 func terrorHTTPErrorHandler() gin.HandlerFunc {
@@ -926,6 +994,6 @@ func terrorHTTPErrorHandler() gin.HandlerFunc {
 		} else {
 			msg = gErr.Error()
 		}
-		c.IndentedJSON(http.StatusBadRequest, openapi.ErrorWithMessage{ErrorMsg: msg, ErrorCode: code})
+		c.IndentedJSON(http.StatusBadRequest, openapi.ErrorWithMessage{ErrorMsg: redact.Text(msg), ErrorCode: code})
 	}
 }

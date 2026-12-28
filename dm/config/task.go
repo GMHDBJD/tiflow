@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"sort"
@@ -29,7 +30,9 @@ import (
 	"github.com/docker/go-units"
 	"github.com/dustin/go-humanize"
 	"github.com/pingcap/tidb/pkg/lightning/config"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	router "github.com/pingcap/tidb/pkg/util/table-router"
 	"github.com/pingcap/tiflow/dm/config/dbconfig"
@@ -252,6 +255,8 @@ const (
 	LoadModeLogical LoadMode = "logical"
 	// LoadModePhysical means use local backend of lightning to load data, which ingest SST files to load data.
 	LoadModePhysical LoadMode = "physical"
+	// LoadModeImportInto means use import-into backend of lightning to load data, which uses IMPORT INTO SQL statement.
+	LoadModeImportInto LoadMode = "import-into"
 )
 
 // LogicalDuplicateResolveType defines the duplication resolution when meet duplicate rows for logical import.
@@ -340,7 +345,7 @@ func (m *LoaderConfig) adjust() error {
 	}
 	m.ImportMode = LoadMode(strings.ToLower(string(m.ImportMode)))
 	switch m.ImportMode {
-	case LoadModeLoader, LoadModeSQL, LoadModeLogical, LoadModePhysical:
+	case LoadModeLoader, LoadModeSQL, LoadModeLogical, LoadModePhysical, LoadModeImportInto:
 	default:
 		return terror.ErrConfigInvalidLoadMode.Generate(m.ImportMode)
 	}
@@ -416,6 +421,31 @@ type SyncerConfig struct {
 	SafeModeDuration string `yaml:"safe-mode-duration" toml:"safe-mode-duration" json:"safe-mode-duration"`
 	// deprecated, use `ansi-quotes` in top level config instead
 	EnableANSIQuotes bool `yaml:"enable-ansi-quotes" toml:"enable-ansi-quotes" json:"enable-ansi-quotes"`
+}
+
+// IsForeignKeyChecksEnabled reports whether the downstream session keeps FK checks on.
+func IsForeignKeyChecksEnabled(session map[string]string) bool {
+	for key, value := range session {
+		if strings.EqualFold(key, "foreign_key_checks") {
+			trimmed := strings.Trim(value, " '\"")
+			return variable.TiDBOptOn(trimmed)
+		}
+	}
+	return false
+}
+
+// CheckForeignKeyChecksSyncerOptions rejects syncer options that change DML statement boundaries.
+func CheckForeignKeyChecksSyncerOptions(session map[string]string, syncerCfg SyncerConfig) error {
+	if !IsForeignKeyChecksEnabled(session) {
+		return nil
+	}
+	if syncerCfg.Compact {
+		return terror.ErrConfigUnsupportedForeignKeyChecksOption.Generate("compact")
+	}
+	if syncerCfg.MultipleRows {
+		return terror.ErrConfigUnsupportedForeignKeyChecksOption.Generate("multiple-rows")
+	}
+	return nil
 }
 
 // DefaultSyncerConfig return default syncer config for task.
@@ -509,6 +539,10 @@ type TaskConfig struct {
 	IsSharding                bool   `yaml:"is-sharding" toml:"is-sharding" json:"is-sharding"`
 	ShardMode                 string `yaml:"shard-mode" toml:"shard-mode" json:"shard-mode"` // when `shard-mode` set, we always enable sharding support.
 	StrictOptimisticShardMode bool   `yaml:"strict-optimistic-shard-mode" toml:"strict-optimistic-shard-mode" json:"strict-optimistic-shard-mode"`
+
+	// MetricLabels are propagated to task-scoped metrics. They are opaque to DM.
+	MetricLabels map[string]string `yaml:"metric-labels,omitempty" toml:"metric-labels,omitempty" json:"metric-labels,omitempty"`
+
 	// treat it as hidden configuration
 	IgnoreCheckingItems []string `yaml:"ignore-checking-items" toml:"ignore-checking-items" json:"ignore-checking-items"`
 	// we store detail status in meta
@@ -605,6 +639,37 @@ func (c *TaskConfig) String() string {
 		log.L().Error("marshal task config to yaml", zap.String("task", c.Name), log.ShortError(err))
 	}
 	return string(cfg)
+}
+
+// Redacted returns a copy for diagnostics with storage credentials hidden.
+func (c *TaskConfig) Redacted() *TaskConfig {
+	result := *c
+	cloneLoader := func(loader *LoaderConfig) *LoaderConfig {
+		if loader == nil {
+			return nil
+		}
+		copyLoader := *loader
+		copyLoader.Dir = objstore.RedactURL(loader.Dir)
+		return &copyLoader
+	}
+	if c.Loaders != nil {
+		result.Loaders = make(map[string]*LoaderConfig, len(c.Loaders))
+		for name, loader := range c.Loaders {
+			result.Loaders[name] = cloneLoader(loader)
+		}
+	}
+	if c.MySQLInstances != nil {
+		result.MySQLInstances = make([]*MySQLInstance, len(c.MySQLInstances))
+		for i, instance := range c.MySQLInstances {
+			if instance == nil {
+				continue
+			}
+			copyInstance := *instance
+			copyInstance.Loader = cloneLoader(instance.Loader)
+			result.MySQLInstances[i] = &copyInstance
+		}
+	}
+	return &result
 }
 
 // JSON returns the config's json string.
@@ -864,6 +929,13 @@ func (c *TaskConfig) adjust() error {
 		}
 		if inst.LoaderThread != 0 {
 			inst.Loader.PoolSize = inst.LoaderThread
+		}
+
+		// import-into does not support sharding / multi-source tasks.
+		// NOTE: TaskConfig.adjust() runs before generating SubTaskConfig, so we validate it here
+		// to avoid multi-source import-into tasks passing admission and failing later at runtime.
+		if len(c.MySQLInstances) > 1 && strings.EqualFold(string(inst.Loader.ImportMode), string(LoadModeImportInto)) {
+			return terror.ErrConfigImportIntoShardingNotSupport.Generate()
 		}
 
 		if len(inst.SyncerConfigName) > 0 {
@@ -1215,6 +1287,7 @@ func (c *SyncerConfigForDowngrade) omitDefaultVals() {
 // When we add any new config item into SourceConfig, we should update it also.
 type TaskConfigForDowngrade struct {
 	Name                    string                               `yaml:"name"`
+	MetricLabels            map[string]string                    `yaml:"metric-labels,omitempty"`
 	TaskMode                string                               `yaml:"task-mode"`
 	IsSharding              bool                                 `yaml:"is-sharding"`
 	ShardMode               string                               `yaml:"shard-mode"`
@@ -1252,6 +1325,7 @@ func NewTaskConfigForDowngrade(taskConfig *TaskConfig) *TaskConfigForDowngrade {
 	targetDB := *taskConfig.TargetDB
 	return &TaskConfigForDowngrade{
 		Name:                      taskConfig.Name,
+		MetricLabels:              maps.Clone(taskConfig.MetricLabels),
 		TaskMode:                  taskConfig.TaskMode,
 		IsSharding:                taskConfig.IsSharding,
 		ShardMode:                 taskConfig.ShardMode,

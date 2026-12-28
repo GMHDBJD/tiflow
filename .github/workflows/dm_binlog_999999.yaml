@@ -13,7 +13,7 @@ on:
 jobs:
   test-binlog-999999:
     name: Test binlog 999999
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-24.04
     services:
       docker:
         image: docker:19.03.12
@@ -21,18 +21,19 @@ jobs:
           --privileged
 
     steps:
-      - name: Set up Go env
-        uses: actions/setup-go@v3
-        with:
-          go-version: '1.23'
-
       - name: Check out code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v6
+
+      - name: Set up Go env
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
 
       - name: Check out code by workflow dispatch
         if: ${{ github.event.inputs.pr != '' }}
-        uses: actions/checkout@v2
+        uses: actions/checkout@v6
         with:
+          repository: pingcap/tiflow
           ref: refs/pull/${{ github.event.inputs.pr }}/head
 
       - name: Set DOCKER_HOST
@@ -43,15 +44,9 @@ jobs:
           sudo curl -L "https://github.com/docker/compose/releases/download/1.29.2/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
           sudo chmod +x /usr/local/bin/docker-compose
 
-      - name: Cache go modules
-        uses: actions/cache@v4
-        with:
-          path: ~/go/pkg/mod
-          key: ${{ runner.os }}-ticdc-${{ hashFiles('go.sum') }}
-
       - name: Cache Tools
         id: cache-tools
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: tools/bin
           key: ${{ runner.os }}-ticdc-tools-${{ hashFiles('tools/check/go.sum') }}
@@ -64,7 +59,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y curl
           sudo docker-compose -f ./dm/tests/binlog_999999/docker-compose.yml up -d
-          curl http://download.pingcap.org/tidb-nightly-linux-amd64.tar.gz | tar xz
+          curl --fail --location --retry 3 --retry-all-errors --retry-delay 5 \
+            --output tidb-nightly-linux-amd64.tar.gz \
+            https://download.pingcap.com/tidb-nightly-linux-amd64.tar.gz
+          tar xzf tidb-nightly-linux-amd64.tar.gz
           mv tidb-nightly-linux-amd64/bin/tidb-server bin/
           curl -O https://dl.min.io/server/minio/release/linux-amd64/minio
           chmod +x minio
@@ -123,7 +121,7 @@ jobs:
       # Update logs as artifact seems not stable, so we set `continue-on-error: true` here.
       - name: Upload logs
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: ${{ always() }}
         with:
           name: test-binlog-999999

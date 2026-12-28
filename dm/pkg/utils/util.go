@@ -27,7 +27,9 @@ import (
 	gmysql "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tiflow/dm/pkg/cancelcause"
 	"github.com/pingcap/tiflow/dm/pkg/log"
+	"github.com/pingcap/tiflow/dm/pkg/redact"
 	"github.com/pingcap/tiflow/dm/pkg/terror"
 	"go.uber.org/zap"
 	"golang.org/x/net/http/httpproxy"
@@ -141,7 +143,8 @@ func WaitSomething(backoff int, waitTime time.Duration, fn func() bool) bool {
 
 // IsContextCanceledError checks whether err is context.Canceled.
 func IsContextCanceledError(err error) bool {
-	return errors.Cause(err) == context.Canceled
+	cause := errors.Cause(err)
+	return cause == context.Canceled || cause == cancelcause.WorkerFailoverCause()
 }
 
 // IgnoreErrorCheckpoint is used in checkpoint update.
@@ -240,10 +243,10 @@ func proxyFields() []zap.Field {
 	proxyCfg := httpproxy.FromEnvironment()
 	fields := make([]zap.Field, 0, 3)
 	if proxyCfg.HTTPProxy != "" {
-		fields = append(fields, zap.String("http_proxy", proxyCfg.HTTPProxy))
+		fields = append(fields, zap.String("http_proxy", redact.ProxyURL(proxyCfg.HTTPProxy)))
 	}
 	if proxyCfg.HTTPSProxy != "" {
-		fields = append(fields, zap.String("https_proxy", proxyCfg.HTTPSProxy))
+		fields = append(fields, zap.String("https_proxy", redact.ProxyURL(proxyCfg.HTTPSProxy)))
 	}
 	if proxyCfg.NoProxy != "" {
 		fields = append(fields, zap.String("no_proxy", proxyCfg.NoProxy))

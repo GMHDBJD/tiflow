@@ -21,6 +21,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,12 +33,15 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	tidbddl "github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
 	"github.com/pingcap/tidb/pkg/util/filter"
+	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
 	regexprrouter "github.com/pingcap/tidb/pkg/util/regexpr-router"
 	router "github.com/pingcap/tidb/pkg/util/table-router"
 	"github.com/pingcap/tiflow/dm/config"
@@ -53,6 +57,7 @@ import (
 	"github.com/pingcap/tiflow/dm/pkg/ha"
 	"github.com/pingcap/tiflow/dm/pkg/log"
 	parserpkg "github.com/pingcap/tiflow/dm/pkg/parser"
+	"github.com/pingcap/tiflow/dm/pkg/redact"
 	"github.com/pingcap/tiflow/dm/pkg/schema"
 	"github.com/pingcap/tiflow/dm/pkg/shardddl/optimism"
 	"github.com/pingcap/tiflow/dm/pkg/shardddl/pessimism"
@@ -97,6 +102,11 @@ const (
 	skipJobIdx = iota
 	ddlJobIdx
 	workerJobTSArrayInitSize // size = skip + ddl
+
+	unhandledEventSampleInterval = 5 * time.Minute
+	unhandledEventSampleFirst    = 1
+
+	maxSchemaFileReadConcurrency = 16
 )
 
 // waitXIDStatus represents the status for waiting XID event when pause/stop task.
@@ -165,6 +175,12 @@ type Syncer struct {
 	baList          *filter.Filter
 	exprFilterGroup *ExprFilterGroup
 	sessCtx         sessionctx.Context
+	causalityCtx    sessionctx.Context
+
+	foreignKeyRouteTopologyMu sync.Mutex
+	// foreignKeyRouteTopologyChecked records a successful task-level 1:1 route
+	// topology check for the current cache generation.
+	foreignKeyRouteTopologyChecked bool
 
 	running atomic.Bool
 	closed  atomic.Bool
@@ -255,7 +271,9 @@ type Syncer struct {
 	charsetAndDefaultCollation map[string]string
 	idAndCollationMap          map[int]string
 
-	ddlWorker *DDLWorker
+	ddlWorker            *DDLWorker
+	fetchBinlogLogger    *zap.Logger
+	unhandledEventLogger *zap.Logger
 }
 
 // NewSyncer creates a new Syncer.
@@ -291,6 +309,7 @@ func NewSyncer(cfg *config.SubTaskConfig, etcdClient *clientv3.Client, relay rel
 	syncer.checkpoint = NewRemoteCheckPoint(syncer.tctx, cfg, syncer.metricsProxies, syncer.checkpointID())
 
 	syncer.binlogType = binlogstream.RelayToBinlogType(relay)
+	syncer.fetchBinlogLogger = log.NewRetrySampleLogger(logger, zap.String("binlogType", syncer.binlogType.String()))
 	syncer.readerHub = streamer.GetReaderHub()
 
 	if cfg.ShardMode == config.ShardPessimistic {
@@ -307,6 +326,11 @@ func NewSyncer(cfg *config.SubTaskConfig, etcdClient *clientv3.Client, relay rel
 	syncer.lastCheckpointFlushedTime = time.Time{}
 	syncer.relay = relay
 	syncer.safeMode = sm.NewSafeMode()
+	syncer.unhandledEventLogger = tidblogutil.SampleLoggerFactory(
+		unhandledEventSampleInterval,
+		unhandledEventSampleFirst,
+		logFields...,
+	)()
 
 	return syncer
 }
@@ -343,6 +367,10 @@ func (s *Syncer) closeJobChans() {
 	s.jobsClosed.Store(true)
 }
 
+func (s *Syncer) recordUnhandledEvent(message string, ev interface{}) {
+	s.unhandledEventLogger.Warn(message, zap.String("type", fmt.Sprintf("%T", ev)))
+}
+
 // Type implements Unit.Type.
 func (s *Syncer) Type() pb.UnitType {
 	return pb.UnitType_Sync
@@ -372,6 +400,9 @@ func (s *Syncer) Init(ctx context.Context) (err error) {
 	}()
 
 	tctx := s.tctx.WithContext(ctx)
+	if err := config.CheckForeignKeyChecksSyncerOptions(s.cfg.To.Session, s.cfg.SyncerConfig); err != nil {
+		return err
+	}
 	s.upstreamTZ, s.upstreamTZStr, err = str2TimezoneOrFromDB(tctx, "", conn.UpstreamDBConfig(&s.cfg.From))
 	if err != nil {
 		return err
@@ -424,6 +455,18 @@ func (s *Syncer) Init(ctx context.Context) (err error) {
 	}
 	s.sessCtx = utils.NewSessionCtx(vars)
 	s.exprFilterGroup = NewExprFilterGroup(s.tctx, s.sessCtx, s.cfg.ExprFilter)
+
+	causalityVars := map[string]string{
+		"time_zone": s.timezone.String(),
+	}
+	// Expression-index causality uses the downstream apply SQL mode.
+	for k, v := range s.cfg.To.Session {
+		if strings.EqualFold(k, "sql_mode") {
+			causalityVars["sql_mode"] = v
+			break
+		}
+	}
+	s.causalityCtx = utils.NewSessionCtx(causalityVars)
 	// create an empty Tracker and will be initialized in `Run`
 	s.schemaTracker = schema.NewTracker()
 
@@ -507,9 +550,26 @@ func (s *Syncer) Init(ctx context.Context) (err error) {
 		metricProxies.Init(s.cfg.MetricsFactory)
 	}
 	s.metricsProxies = metricProxies.CacheForOneTask(s.cfg.Name, s.cfg.WorkerName, s.cfg.SourceID)
+	s.updateSyncerBinlogMetrics(s.checkpoint.GlobalPoint())
 
 	s.ddlWorker = NewDDLWorker(&s.tctx.Logger, s)
 	return nil
+}
+
+func (s *Syncer) updateSyncerBinlogMetrics(checkpoint binlog.Location) {
+	s.metricsProxies.Metrics.BinlogSyncerPosGauge.Set(float64(checkpoint.Position.Pos))
+
+	index, err := utils.GetFilenameIndex(checkpoint.Position.Name)
+	if err != nil {
+		// An empty binlog filename is expected for a fresh or GTID-only checkpoint.
+		// Use NaN so the unknown file number is not exposed as a valid zero value.
+		s.metricsProxies.Metrics.BinlogSyncerFileGauge.Set(math.NaN())
+		if checkpoint.Position.Name != "" {
+			s.tctx.L().Warn("fail to get index number of checkpoint binlog file", log.ShortError(err))
+		}
+		return
+	}
+	s.metricsProxies.Metrics.BinlogSyncerFileGauge.Set(float64(index))
 }
 
 // buildLowerCaseTableNamesMap build a lower case schema map and lower case table map for all tables
@@ -904,6 +964,7 @@ func (s *Syncer) trackTableInfoFromDownstream(tctx *tcontext.Context, sourceTabl
 	if err = s.schemaTracker.Exec(tctx.Ctx, sourceTable.Schema, createStmt); err != nil {
 		return terror.ErrSchemaTrackerCannotCreateTable.Delegate(err, sourceTable)
 	}
+	s.resetForeignKeyRouteTopologyCheckCache()
 
 	return nil
 }
@@ -1560,7 +1621,7 @@ func (s *Syncer) syncDDL(queueBucket string, db *dbconn.DBConn, ddlJobChan chan 
 			case s.optimist.PendingOperation() == nil:
 				err = terror.ErrWorkerDDLLockOpNotFound.Generate(shardInfo)
 			default:
-				err = s.optimist.DoneOperation(*(s.optimist.PendingOperation()))
+				err = s.optimist.DoneOperation(*s.optimist.PendingOperation())
 			}
 		}
 		if err != nil {
@@ -1798,6 +1859,11 @@ func (s *Syncer) Run(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	// Init initializes metrics for tasks that do not enter Run. Refresh them
+	// here because Run may select a different checkpoint from start time or
+	// metadata, and GTID adjustment may further update the global checkpoint.
+	s.updateSyncerBinlogMetrics(s.checkpoint.GlobalPoint())
+
 	if fresh && config.HasLoad(s.cfg.Mode) {
 		delLoadTask = true
 		flushCheckpoint = true
@@ -1860,7 +1926,7 @@ func (s *Syncer) Run(ctx context.Context) (err error) {
 	if freshAndAllMode {
 		err = s.loadTableStructureFromDump(ctx)
 		if err != nil {
-			s.tctx.L().Warn("error happened when load table structure from dump files", zap.Error(err))
+			s.tctx.L().Warn("error happened when load table structure from dump files", redact.Error(err))
 			cleanDumpFile = false
 		} else {
 			err = s.flushCheckPoints()
@@ -1878,8 +1944,8 @@ func (s *Syncer) Run(ctx context.Context) (err error) {
 
 	if cleanDumpFile {
 		s.tctx.L().Info("try to remove all dump files")
-		if err = storage.RemoveAll(ctx, s.cfg.Dir, nil); err != nil {
-			s.tctx.L().Warn("error when remove loaded dump folder", zap.String("data folder", s.cfg.Dir), zap.Error(err))
+		if err = storage.RemoveAll(ctx, s.cfg.Dir, s.cfg.ExtStorage); err != nil {
+			s.tctx.L().Warn("error when remove loaded dump folder", zap.String("data folder", objstore.RedactURL(s.cfg.Dir)), redact.Error(err))
 		}
 	}
 
@@ -2200,7 +2266,7 @@ func (s *Syncer) Run(ctx context.Context) (err error) {
 		}
 
 		if err != nil {
-			s.tctx.L().Error("fail to fetch binlog", log.ShortError(err))
+			s.fetchBinlogLogger.Error("fail to fetch binlog", log.ShortError(err))
 
 			if isConnectionRefusedError(err) {
 				return err
@@ -2443,7 +2509,7 @@ func (s *Syncer) Run(ctx context.Context) (err error) {
 				case *replication.TableMapEvent:
 				case *replication.FormatDescriptionEvent:
 				default:
-					s.tctx.L().Warn("unhandled event from transaction payload", zap.String("type", fmt.Sprintf("%T", tpevt)))
+					s.recordUnhandledEvent("unhandled event from transaction payload", tpevt)
 				}
 			}
 			if needContinue {
@@ -2452,7 +2518,7 @@ func (s *Syncer) Run(ctx context.Context) (err error) {
 		case *replication.TableMapEvent:
 		case *replication.FormatDescriptionEvent:
 		default:
-			s.tctx.L().Warn("unhandled event", zap.String("type", fmt.Sprintf("%T", ev)))
+			s.recordUnhandledEvent("unhandled event", ev)
 		}
 		if err2 != nil {
 			if err := s.handleEventError(err2, startLocation, endLocation, e.Header.EventType == replication.QUERY_EVENT, originSQL); err != nil {
@@ -2796,7 +2862,13 @@ func generateExtendColumn(data [][]interface{}, r *regexprrouter.RouteTable, tab
 }
 
 // trackDDL tracks ddl in schemaTracker.
-func (s *Syncer) trackDDL(usedSchema string, trackInfo *ddlInfo, ec *eventContext) error {
+func (s *Syncer) trackDDL(usedSchema string, trackInfo *ddlInfo, ec *eventContext) (errRet error) {
+	defer func() {
+		if errRet == nil {
+			s.resetForeignKeyRouteTopologyCheckCache()
+		}
+	}()
+
 	var (
 		srcTables    = trackInfo.sourceTables
 		targetTables = trackInfo.targetTables
@@ -3005,14 +3077,19 @@ func (s *Syncer) genRouter() error {
 
 func (s *Syncer) loadTableStructureFromDump(ctx context.Context) error {
 	logger := s.tctx.L()
-	// TODO: delete this check after we support parallel reading the files to improve load speed
-	if !storage.IsLocalDiskPath(s.cfg.LoaderConfig.Dir) {
-		logger.Warn("skip load table structure from dump files for non-local-dir loader because it may be slow", zap.String("loaderDir", s.cfg.LoaderConfig.Dir))
-		return nil
+	dumpStorage := s.cfg.ExtStorage
+	if dumpStorage == nil {
+		var err error
+		dumpStorage, err = storage.CreateStorage(ctx, s.cfg.LoaderConfig.Dir)
+		if err != nil {
+			logger.Warn("fail to create dump storage", redact.Error(err))
+			return err
+		}
+		defer dumpStorage.Close()
 	}
-	files, err := storage.CollectDirFiles(ctx, s.cfg.LoaderConfig.Dir, nil)
+	files, err := storage.CollectDirFiles(ctx, s.cfg.LoaderConfig.Dir, dumpStorage)
 	if err != nil {
-		logger.Warn("fail to get dump files", zap.Error(err))
+		logger.Warn("fail to get dump files", redact.Error(err))
 		return err
 	}
 	var dbs, tables []string
@@ -3052,19 +3129,39 @@ func (s *Syncer) loadTableStructureFromDump(ctx context.Context) error {
 	if err != nil {
 		logger.Error("failed to create parser from SQL Mode, will skip loadTableStructureFromDump",
 			zap.String("SQLMode", s.cfg.LoaderConfig.SQLMode),
-			zap.Error(err))
+			redact.Error(err))
 		return err
 	}
 
-	for _, dbAndFile := range tableFiles {
+	type schemaFileReadResult struct {
+		content []byte
+		err     error
+	}
+	readConcurrency := min(max(s.cfg.LoaderConfig.PoolSize, 1), maxSchemaFileReadConcurrency)
+	readResults, err := mydump.ParallelProcess(
+		ctx,
+		tableFiles,
+		readConcurrency,
+		func(ctx context.Context, dbAndFile [2]string) (schemaFileReadResult, error) {
+			content, readErr := storage.ReadFile(ctx, s.cfg.LoaderConfig.Dir, dbAndFile[1], dumpStorage)
+			// Keep reading the remaining schema files and report the first error,
+			// which preserves the existing best-effort behavior.
+			return schemaFileReadResult{content: content, err: readErr}, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+
+	for i, dbAndFile := range tableFiles {
 		db, file := dbAndFile[0], dbAndFile[1]
-		content, err2 := storage.ReadFile(ctx, s.cfg.LoaderConfig.Dir, file, nil)
+		content, err2 := readResults[i].content, readResults[i].err
 		if err2 != nil {
 			logger.Warn("fail to read file for creating table in schema tracker",
 				zap.String("db", db),
-				zap.String("path", s.cfg.LoaderConfig.Dir),
+				zap.String("path", objstore.RedactURL(s.cfg.LoaderConfig.Dir)),
 				zap.String("file", file),
-				zap.Error(err2))
+				redact.Error(err2))
 			setFirstErr(err2)
 			continue
 		}
@@ -3078,10 +3175,10 @@ func (s *Syncer) loadTableStructureFromDump(ctx context.Context) error {
 			if err != nil {
 				logger.Warn("fail to parse statement for creating table in schema tracker",
 					zap.String("db", db),
-					zap.String("path", s.cfg.LoaderConfig.Dir),
+					zap.String("path", objstore.RedactURL(s.cfg.LoaderConfig.Dir)),
 					zap.String("file", file),
 					zap.ByteString("statement", stmt),
-					zap.Error(err))
+					redact.Error(err))
 				setFirstErr(err)
 				continue
 			}
@@ -3094,10 +3191,10 @@ func (s *Syncer) loadTableStructureFromDump(ctx context.Context) error {
 				err = s.schemaTracker.Exec(ctx, db, stmtNode)
 				if err != nil {
 					logger.Warn("fail to create table for dump files",
-						zap.Any("path", s.cfg.LoaderConfig.Dir),
+						zap.String("path", objstore.RedactURL(s.cfg.LoaderConfig.Dir)),
 						zap.Any("file", file),
 						zap.ByteString("statement", stmt),
-						zap.Error(err))
+						redact.Error(err))
 					setFirstErr(err)
 					continue
 				}
@@ -3109,10 +3206,10 @@ func (s *Syncer) loadTableStructureFromDump(ctx context.Context) error {
 				err = s.schemaTracker.Exec(ctx, db, stmtNode)
 				if err != nil {
 					logger.Warn("fail to create table for dump files",
-						zap.Any("path", s.cfg.LoaderConfig.Dir),
+						zap.String("path", objstore.RedactURL(s.cfg.LoaderConfig.Dir)),
 						zap.Any("file", file),
 						zap.ByteString("statement", stmt),
-						zap.Error(err))
+						redact.Error(err))
 					setFirstErr(err)
 					continue
 				}
@@ -3348,17 +3445,35 @@ func (s *Syncer) Resume(ctx context.Context, pr chan pb.ProcessResult) {
 
 // CheckCanUpdateCfg check if task config can be updated.
 // 1. task must not in a pessimistic ddl state.
-// 2. only balist, route/filter rules and syncerConfig can be updated at this moment.
+// 2. only balist, route/filter rules, syncerConfig and metric labels can be updated at this moment.
 // 3. some config fields from sourceCfg also can be updated, see more in func `copyConfigFromSource`.
 func (s *Syncer) CheckCanUpdateCfg(newCfg *config.SubTaskConfig) error {
 	s.RLock()
 	defer s.RUnlock()
+	if err := config.CheckForeignKeyChecksSyncerOptions(newCfg.To.Session, newCfg.SyncerConfig); err != nil {
+		return err
+	}
+	if s.cfg.SyncerConfig.SafeMode != newCfg.SyncerConfig.SafeMode {
+		return terror.ErrWorkerUpdateSubTaskConfig.Generatef(
+			"can't update safe-mode for syncer because it requires reinitialization, task: %s",
+			s.cfg.Name,
+		)
+	}
 	// can't update when in sharding merge
 	if s.cfg.ShardMode == config.ShardPessimistic {
 		_, tables := s.sgk.UnresolvedTables()
 		if len(tables) > 0 {
 			return terror.ErrSyncerUnitUpdateConfigInSharding.Generate(tables)
 		}
+	}
+	if err := s.checkForeignKeyCausalityConfigUpdate(newCfg); err != nil {
+		return err
+	}
+	if config.IsForeignKeyChecksEnabled(s.cfg.To.Session) != config.IsForeignKeyChecksEnabled(newCfg.To.Session) {
+		return terror.ErrWorkerUpdateSubTaskConfig.Generatef(
+			"can't update foreign_key_checks for syncer because it requires reinitialization, task: %s",
+			s.cfg.Name,
+		)
 	}
 
 	oldCfg, err := s.cfg.Clone()
@@ -3370,6 +3485,7 @@ func (s *Syncer) CheckCanUpdateCfg(newCfg *config.SubTaskConfig) error {
 	oldCfg.RouteRules = newCfg.RouteRules
 	oldCfg.FilterRules = newCfg.FilterRules
 	oldCfg.SyncerConfig = newCfg.SyncerConfig
+	oldCfg.MetricLabels = newCfg.MetricLabels
 	oldCfg.To.Session = newCfg.To.Session // session is adjusted in `createDBs`
 
 	// support fields that changed in func `copyConfigFromSource`
@@ -3388,7 +3504,7 @@ func (s *Syncer) CheckCanUpdateCfg(newCfg *config.SubTaskConfig) error {
 	newCfg.DumpIOTotalBytes = oldCfg.DumpIOTotalBytes
 
 	if oldCfg.String() != newCfg.String() {
-		s.tctx.L().Warn("can not update cfg", zap.Stringer("old cfg", oldCfg), zap.Stringer("new cfg", newCfg))
+		s.tctx.L().Warn("can not update cfg", zap.Stringer("old cfg", oldCfg.Redacted()), zap.Stringer("new cfg", newCfg.Redacted()))
 		return terror.ErrWorkerUpdateSubTaskConfig.Generatef("can't update subtask config for syncer because new config contains some fields that should not be changed, task: %s", s.cfg.Name)
 	}
 	return nil
@@ -3397,18 +3513,23 @@ func (s *Syncer) CheckCanUpdateCfg(newCfg *config.SubTaskConfig) error {
 // Update implements Unit.Update
 // now, only support to update config for routes, filters, column-mappings, block-allow-list
 // now no config diff implemented, so simply re-init use new config.
-func (s *Syncer) Update(ctx context.Context, cfg *config.SubTaskConfig) error {
+func (s *Syncer) Update(ctx context.Context, cfg *config.SubTaskConfig) (err error) {
 	s.Lock()
 	defer s.Unlock()
+	if err := config.CheckForeignKeyChecksSyncerOptions(cfg.To.Session, cfg.SyncerConfig); err != nil {
+		return err
+	}
 	if s.cfg.ShardMode == config.ShardPessimistic {
 		_, tables := s.sgk.UnresolvedTables()
 		if len(tables) > 0 {
 			return terror.ErrSyncerUnitUpdateConfigInSharding.Generate(tables)
 		}
 	}
+	if err := s.checkForeignKeyCausalityConfigUpdate(cfg); err != nil {
+		return err
+	}
 
 	var (
-		err             error
 		oldBaList       *filter.Filter
 		oldTableRouter  *regexprrouter.RouteTable
 		oldBinlogFilter *bf.BinlogEvent
@@ -3416,6 +3537,7 @@ func (s *Syncer) Update(ctx context.Context, cfg *config.SubTaskConfig) error {
 
 	defer func() {
 		if err == nil {
+			s.resetForeignKeyRouteTopologyCheckCache()
 			return
 		}
 		if oldBaList != nil {
@@ -3707,8 +3829,180 @@ func (s *Syncer) getTrackedTableInfo(table *filter.Table) (*model.TableInfo, err
 	return s.schemaTracker.GetTableInfo(table)
 }
 
-func (s *Syncer) getDownStreamTableInfo(tctx *tcontext.Context, tableID string, originTI *model.TableInfo) (*schema.DownstreamTableInfo, error) {
-	return s.schemaTracker.GetDownStreamTableInfo(tctx, tableID, originTI)
+func (s *Syncer) needForeignKeyCausality() bool {
+	return config.IsForeignKeyChecksEnabled(s.cfg.To.Session) && s.cfg.WorkerCount > 1
+}
+
+// precheckForeignKeyRouteTopology rejects many-to-one routes in this task.
+func (s *Syncer) precheckForeignKeyRouteTopology(ctx context.Context) error {
+	if len(s.cfg.RouteRules) == 0 {
+		return nil
+	}
+	if s.isForeignKeyRouteTopologyChecked() {
+		return nil
+	}
+
+	if s.fromDB == nil {
+		// DML processing should have an upstream connection before topology validation.
+		return terror.ErrSyncerUnitNotSupportedOperate.Generatef(
+			"foreign key causality with route under foreign_key_checks=1 and worker_count>1 requires source route topology check, but upstream connection is not initialized",
+		)
+	}
+
+	sourceTables, err := s.fromDB.FetchAllDoTables(ctx, s.baList)
+	if err != nil {
+		return err
+	}
+
+	// FK causality in this mode requires the task-level route topology to be 1:1.
+	targetToSources := make(map[string][]string, len(sourceTables))
+	for schema, tables := range sourceTables {
+		for _, table := range tables {
+			source := &filter.Table{Schema: schema, Name: table}
+			targetID := s.foreignKeyRouteTopologyTableID(s.route(source))
+			sourceID := utils.GenTableID(source)
+			targetToSources[targetID] = append(targetToSources[targetID], sourceID)
+		}
+	}
+
+	targetIDs := make([]string, 0, len(targetToSources))
+	for targetID := range targetToSources {
+		targetIDs = append(targetIDs, targetID)
+	}
+	sort.Strings(targetIDs)
+	for _, targetID := range targetIDs {
+		sources := targetToSources[targetID]
+		if len(sources) <= 1 {
+			continue
+		}
+		sort.Strings(sources)
+		target := utils.UnpackTableID(targetID)
+		return terror.ErrSyncerUnitNotSupportedOperate.Generatef(
+			"foreign key causality with shared-target route under foreign_key_checks=1 and worker_count>1 is not supported; target table %s is mapped from source tables %s; only 1:1 route is supported",
+			target.String(),
+			strings.Join(sources, ", "),
+		)
+	}
+
+	s.markForeignKeyRouteTopologyChecked()
+	return nil
+}
+
+// foreignKeyRouteTopologyTableID returns the table ID used for one routed target table.
+func (s *Syncer) foreignKeyRouteTopologyTableID(table *filter.Table) string {
+	if s.cfg.CaseSensitive {
+		return utils.GenTableID(table)
+	}
+	return utils.GenTableID(&filter.Table{
+		Schema: strings.ToLower(table.Schema),
+		Name:   strings.ToLower(table.Name),
+	})
+}
+
+func (s *Syncer) isForeignKeyRouteTopologyChecked() bool {
+	s.foreignKeyRouteTopologyMu.Lock()
+	defer s.foreignKeyRouteTopologyMu.Unlock()
+	return s.foreignKeyRouteTopologyChecked
+}
+
+func (s *Syncer) markForeignKeyRouteTopologyChecked() {
+	s.foreignKeyRouteTopologyMu.Lock()
+	defer s.foreignKeyRouteTopologyMu.Unlock()
+	s.foreignKeyRouteTopologyChecked = true
+}
+
+// resetForeignKeyRouteTopologyCheckCache clears successful route topology checks.
+func (s *Syncer) resetForeignKeyRouteTopologyCheckCache() {
+	s.foreignKeyRouteTopologyMu.Lock()
+	defer s.foreignKeyRouteTopologyMu.Unlock()
+	s.foreignKeyRouteTopologyChecked = false
+}
+
+func (s *Syncer) precheckForeignKeyReferencedTables(
+	rootTable *filter.Table,
+	currentTable *filter.Table,
+	currentTableInfo *model.TableInfo,
+	downstreamTableInfo *schema.DownstreamTableInfo,
+	visiting map[string]struct{},
+) error {
+	if !config.IsForeignKeyChecksEnabled(s.cfg.To.Session) {
+		return nil
+	}
+	if currentTableInfo == nil || downstreamTableInfo == nil || downstreamTableInfo.TableInfo == nil {
+		return nil
+	}
+	if len(downstreamTableInfo.TableInfo.ForeignKeys) == 0 || len(currentTableInfo.ForeignKeys) == 0 {
+		return nil
+	}
+
+	tableID := utils.GenTableID(currentTable)
+	if _, ok := visiting[tableID]; ok {
+		return nil
+	}
+	visiting[tableID] = struct{}{}
+	defer delete(visiting, tableID)
+
+	for _, fk := range currentTableInfo.ForeignKeys {
+		parentSchema := fk.RefSchema.O
+		if parentSchema == "" {
+			parentSchema = currentTable.Schema
+		}
+		parentTable := &filter.Table{Schema: parentSchema, Name: fk.RefTable.O}
+		if s.skipByTable(parentTable) {
+			return terror.ErrSyncerUnitNotSupportedOperate.Generatef(
+				"foreign_key_checks=1 is not supported when replicated table %s depends on parent/ancestor table %s filtered by block-allow-list; please include the parent table in block-allow-list or disable foreign_key_checks",
+				rootTable.String(),
+				parentTable.String(),
+			)
+		}
+
+		parentTableInfo, err := s.schemaTracker.GetTableInfo(parentTable)
+		if err != nil {
+			return terror.ErrSchemaTrackerCannotGetTable.Delegate(err, parentTable)
+		}
+		if err := s.precheckForeignKeyReferencedTables(rootTable, parentTable, parentTableInfo, downstreamTableInfo, visiting); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (s *Syncer) prepareDownStreamTableInfo(
+	tctx *tcontext.Context,
+	sourceTable *filter.Table,
+	targetTable *filter.Table,
+	originTI *model.TableInfo,
+) (*schema.DownstreamTableInfo, error) {
+	tableID := utils.GenTableID(targetTable)
+	dti, err := s.schemaTracker.GetDownStreamTableInfoWithoutForeignKey(tctx, tableID, originTI)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.precheckForeignKeyReferencedTables(sourceTable, sourceTable, originTI, dti, make(map[string]struct{})); err != nil {
+		return nil, err
+	}
+
+	if !s.needForeignKeyCausality() {
+		return dti.WithoutForeignKeyRelations(), nil
+	}
+	if err := s.precheckForeignKeyRouteTopology(tctx.Ctx); err != nil {
+		return nil, err
+	}
+	var routeResolver schema.TableRouteResolver
+	if len(s.cfg.RouteRules) > 0 {
+		routeResolver = s.route
+	}
+	return s.schemaTracker.InitDownStreamForeignKeyRelations(tctx, sourceTable, targetTable, originTI, routeResolver, s.cfg.CaseSensitive)
+}
+
+func (s *Syncer) getDownStreamTableInfo(
+	tctx *tcontext.Context,
+	sourceTable *filter.Table,
+	targetTable *filter.Table,
+	originTI *model.TableInfo,
+) (*schema.DownstreamTableInfo, error) {
+	return s.prepareDownStreamTableInfo(tctx, sourceTable, targetTable, originTI)
 }
 
 func (s *Syncer) getTableInfoFromCheckpoint(table *filter.Table) *model.TableInfo {

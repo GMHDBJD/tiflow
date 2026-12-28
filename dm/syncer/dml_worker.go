@@ -19,7 +19,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tiflow/dm/config"
 	tcontext "github.com/pingcap/tiflow/dm/pkg/context"
 	"github.com/pingcap/tiflow/dm/pkg/log"
 	"github.com/pingcap/tiflow/dm/pkg/terror"
@@ -63,16 +63,6 @@ type DMLWorker struct {
 	flushCh chan *job
 }
 
-func isForeignKeyChecksEnabled(session map[string]string) bool {
-	for key, value := range session {
-		if strings.EqualFold(key, "foreign_key_checks") {
-			trimmed := strings.Trim(value, " '\"")
-			return variable.TiDBOptOn(trimmed)
-		}
-	}
-	return false
-}
-
 func (w *DMLWorker) shouldDisableForeignKeyChecksForJob(j *job) bool {
 	if !w.foreignKeyChecksEnabled {
 		return false
@@ -86,6 +76,27 @@ func (w *DMLWorker) shouldDisableForeignKeyChecksForJob(j *job) bool {
 	default:
 		return false
 	}
+}
+
+func (w *DMLWorker) validateSafeModeForeignKeyUpdate(jobs []*job) error {
+	if !w.foreignKeyChecksEnabled {
+		return nil
+	}
+	for _, j := range jobs {
+		if j == nil || j.tp != dml || !j.safeMode || j.dml == nil {
+			continue
+		}
+		if j.dml.Type() != sqlmodel.RowChangeUpdate {
+			continue
+		}
+		if j.dml.IsPrimaryOrUniqueKeyUpdated() {
+			return terror.ErrSyncerUnitNotSupportedOperate.Generatef(
+				"safe-mode update with foreign_key_checks=1 and PK/UK changes is not supported; " +
+					"delete+replace may break foreign key constraints and cascade operations",
+			)
+		}
+	}
+	return nil
 }
 
 // dmlWorkerWrap creates and runs a dmlWorker instance and returns flush job channel.
@@ -111,7 +122,7 @@ func dmlWorkerWrap(inCh chan *job, syncer *Syncer) chan *job {
 		syncCtx:                 syncer.syncCtx, // this ctx can be used to cancel all the workers
 		metricProxies:           syncer.metricsProxies,
 		toDBConns:               syncer.toDBConns,
-		foreignKeyChecksEnabled: isForeignKeyChecksEnabled(syncer.cfg.To.Session),
+		foreignKeyChecksEnabled: config.IsForeignKeyChecksEnabled(syncer.cfg.To.Session),
 		inCh:                    inCh,
 		flushCh:                 make(chan *job),
 	}
@@ -271,6 +282,9 @@ func (w *DMLWorker) executeBatchJobs(queueID int, jobs []*job, disableForeignKey
 	}()
 
 	if len(jobs) == 0 {
+		return
+	}
+	if err = w.validateSafeModeForeignKeyUpdate(jobs); err != nil {
 		return
 	}
 	failpoint.Inject("failSecondJob", func() {

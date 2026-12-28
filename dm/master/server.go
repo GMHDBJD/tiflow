@@ -205,11 +205,11 @@ func (s *Server) Start(ctx context.Context) (err error) {
 	// (maybe more requests are sent from chrome or its extensions).
 
 	userHandles := map[string]http.Handler{
-		"/apis/":  apiHandler,
 		"/status": getStatusHandle(),
 		"/debug/": getDebugHandler(),
 	}
 	if s.cfg.OpenAPI {
+		userHandles["/apis/"] = apiHandler
 		if initOpenAPIErr := s.InitOpenAPIHandles(tlsConfig); initOpenAPIErr != nil {
 			return terror.ErrOpenAPICommonError.Delegate(initOpenAPIErr)
 		}
@@ -524,7 +524,7 @@ func (s *Server) StartTask(ctx context.Context, req *pb.StartTaskRequest) (*pb.S
 	}
 	resp.CheckResult = msg
 
-	log.L().Info("", zap.String("task name", cfg.Name), zap.String("task", cfg.JSON()), zap.String("request", "StartTask"))
+	log.L().Info("", zap.String("task name", cfg.Name), zap.String("task", cfg.Redacted().JSON()), zap.String("request", "StartTask"))
 
 	sourceRespCh := make(chan *pb.CommonWorkerResponse, len(stCfgs))
 	if len(req.Sources) > 0 {
@@ -664,17 +664,21 @@ func (s *Server) OperateTask(ctx context.Context, req *pb.OperateTaskRequest) (*
 	resp.Sources = s.getSourceRespsAfterOperation(ctx, req.Name, sources, []string{}, req)
 
 	if req.Op == pb.TaskOp_Delete {
-		// delete meta data for optimist
-		if len(req.Sources) == 0 {
-			err2 = s.optimist.RemoveMetaDataWithTask(req.Name)
-		} else {
-			err2 = s.optimist.RemoveMetaDataWithTaskAndSources(req.Name, sources...)
-		}
-		if err2 != nil {
-			log.L().Error("failed to delete metadata for task", zap.String("task name", req.Name), log.ShortError(err2))
-		}
+		s.removeOptimisticMetaData(req.Name, req.Sources)
 	}
 	return resp, nil
+}
+
+func (s *Server) removeOptimisticMetaData(taskName string, sources []string) {
+	var err error
+	if len(sources) == 0 {
+		err = s.optimist.RemoveMetaDataWithTask(taskName)
+	} else {
+		err = s.optimist.RemoveMetaDataWithTaskAndSources(taskName, sources...)
+	}
+	if err != nil {
+		log.L().Error("failed to delete metadata for task", zap.String("task name", taskName), log.ShortError(err))
+	}
 }
 
 // GetSubTaskCfg implements MasterServer.GetSubTaskCfg.
@@ -699,7 +703,7 @@ func (s *Server) GetSubTaskCfg(ctx context.Context, req *pb.GetSubTaskCfgRequest
 	cfgs := make([]string, 0, len(subCfgs))
 
 	for _, cfg := range subCfgs {
-		cfgBytes, err := cfg.Toml()
+		cfgBytes, err := cfg.Redacted().Toml()
 		if err != nil {
 			// nolint:nilerr
 			return &pb.GetSubTaskCfgResponse{
@@ -748,7 +752,7 @@ func (s *Server) UpdateTask(ctx context.Context, req *pb.UpdateTaskRequest) (*pb
 		return resp, nil
 	}
 	resp.CheckResult = msg
-	log.L().Info("update task", zap.String("task name", cfg.Name), zap.Stringer("task", cfg))
+	log.L().Info("update task", zap.String("task name", cfg.Name), zap.Stringer("task", cfg.Redacted()))
 
 	workerRespCh := make(chan *pb.CommonWorkerResponse, len(stCfgs)+len(req.Sources))
 	if len(req.Sources) > 0 {
@@ -1136,7 +1140,7 @@ func (s *Server) getStatusFromWorkers(
 	)
 	setWorkerResp := func(resp *pb.QueryStatusResponse) {
 		workerRespMu.Lock()
-		workerResps = append(workerResps, resp)
+		workerResps = append(workerResps, resp.Redacted())
 		workerRespMu.Unlock()
 	}
 
@@ -1201,10 +1205,16 @@ func (s *Server) getStatusFromWorkers(
 					workerStatus = &pb.QueryStatusResponse{
 						Result:       false,
 						Msg:          err.Error(),
-						SourceStatus: &pb.SourceStatus{},
+						SourceStatus: &pb.SourceStatus{Worker: w.BaseInfo().Name},
 					}
 				} else {
 					workerStatus = resp.QueryStatus
+					if workerStatus.SourceStatus == nil {
+						workerStatus.SourceStatus = &pb.SourceStatus{}
+					}
+					if workerStatus.SourceStatus.Worker == "" {
+						workerStatus.SourceStatus.Worker = w.BaseInfo().Name
+					}
 				}
 				workerStatus.SourceStatus.Source = sourceID
 				setWorkerResp(workerStatus)
@@ -1428,6 +1438,10 @@ func GetLatestMeta(ctx context.Context, flavor string, dbConfig *dbconfig.DBConf
 }
 
 func AdjustTargetDBSessionCfg(ctx context.Context, dbConfig *dbconfig.DBConfig) error {
+	return AdjustTargetDBSessionCfgWithTimeout(ctx, dbConfig, conn.DefaultDBTimeout)
+}
+
+func AdjustTargetDBSessionCfgWithTimeout(ctx context.Context, dbConfig *dbconfig.DBConfig, timeout time.Duration) error {
 	cfg := *dbConfig
 	if len(cfg.Password) > 0 {
 		cfg.Password = utils.DecryptOrPlaintext(cfg.Password)
@@ -1437,7 +1451,7 @@ func AdjustTargetDBSessionCfg(ctx context.Context, dbConfig *dbconfig.DBConfig) 
 		failpoint.Return(nil)
 	})
 
-	toDB, err := conn.GetDownstreamDB(&cfg)
+	toDB, err := conn.GetDownstreamDBWithTimeout(&cfg, timeout)
 	if err != nil {
 		return err
 	}
@@ -1768,11 +1782,30 @@ func withHost(addr string) string {
 }
 
 func (s *Server) removeMetaData(ctx context.Context, taskName, metaSchema string, toDBCfg *dbconfig.DBConfig) error {
+	return s.removeMetaDataWithTimeout(ctx, taskName, metaSchema, toDBCfg, conn.DefaultDBTimeout)
+}
+
+func (s *Server) removeMetaDataWithTimeout(
+	ctx context.Context,
+	taskName,
+	metaSchema string,
+	toDBCfg *dbconfig.DBConfig,
+	dbTimeout time.Duration,
+) error {
 	failpoint.Inject("MockSkipRemoveMetaData", func() {
 		failpoint.Return(nil)
 	})
 	toDBCfg.Adjust()
 
+	err := s.removeInternalMetaData(taskName)
+	if err != nil {
+		return err
+	}
+
+	return s.removeDownstreamMetaData(ctx, taskName, metaSchema, toDBCfg, dbTimeout)
+}
+
+func (s *Server) removeInternalMetaData(taskName string) error {
 	// clear shard meta data for pessimistic/optimist
 	err := s.pessimist.RemoveMetaData(taskName)
 	if err != nil {
@@ -1786,9 +1819,36 @@ func (s *Server) removeMetaData(ctx context.Context, taskName, metaSchema string
 	if err != nil {
 		return err
 	}
+	return nil
+}
+
+func (s *Server) removeDownstreamMetaData(
+	ctx context.Context,
+	taskName,
+	metaSchema string,
+	toDBCfg *dbconfig.DBConfig,
+	dbTimeout time.Duration,
+) error {
+	failpoint.Inject("MockRemoveDownstreamMetaDataError", func() {
+		failpoint.Return(terror.WithScope(
+			terror.ErrDBDriverError.Generate("mock remove downstream metadata failed"),
+			terror.ScopeDownstream,
+		))
+	})
+	failpoint.Inject("MockBlockOnDownstreamMetaDataCleanup", func(val failpoint.Value) {
+		wait := time.Duration(val.(int)) * time.Millisecond
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			failpoint.Return(ctx.Err())
+		case <-timer.C:
+			failpoint.Return(nil)
+		}
+	})
 
 	// set up db and clear meta data in downstream db
-	baseDB, err := conn.GetDownstreamDB(toDBCfg)
+	baseDB, err := conn.GetDownstreamDBWithTimeout(toDBCfg, dbTimeout)
 	if err != nil {
 		return terror.WithScope(err, terror.ScopeDownstream)
 	}
@@ -1957,7 +2017,7 @@ func (s *Server) waitOperationOk(
 				zap.Stringer("expect", expect),
 				log.ShortError(err))
 		} else {
-			queryResp := resp.QueryStatus
+			queryResp := resp.QueryStatus.Redacted()
 			if queryResp == nil {
 				// should not happen
 				return false, "", nil, errors.Errorf("expect a query-status response, got type %v", resp.Type)
@@ -2468,7 +2528,7 @@ func (s *Server) GetCfg(ctx context.Context, req *pb.GetCfgRequest) (*pb.GetCfgR
 		if taskCfg.TargetDB.Security != nil {
 			taskCfg.TargetDB.Security.ClearSSLBytesData()
 		}
-		return taskCfg.String()
+		return taskCfg.Redacted().String()
 	}
 	switch req.Type {
 	case pb.CfgType_TaskTemplateType:
@@ -2798,7 +2858,7 @@ func (s *Server) checkStartValidationParams(
 	startTime := req.GetStartTimeValue()
 	if startTime != "" {
 		if _, err := utils.ParseStartTime(startTime); err != nil {
-			return "start-time should be in the format like '2006-01-02 15:04:05' or '2006-01-02T15:04:05'", false
+			return fmt.Sprintf("start-time should be in the format like %s", utils.StartTimeFormatHint), false
 		}
 	}
 
@@ -3008,7 +3068,7 @@ func (s *Server) GetValidationStatus(ctx context.Context, req *pb.GetValidationS
 		// nolint:nilerr
 		return resp, nil
 	}
-	log.L().Info("query validation status", zap.Reflect("subtask", subTaskCfgs))
+	log.L().Info("query validation status", zap.Reflect("subtask", redactedSubTaskCfgs(subTaskCfgs)))
 	var (
 		workerResps  = make([]*pb.GetValidationStatusResponse, 0)
 		workerRespMu sync.Mutex
@@ -3070,7 +3130,7 @@ func (s *Server) GetValidationError(ctx context.Context, req *pb.GetValidationEr
 		// nolint:nilerr
 		return resp, nil
 	}
-	log.L().Info("query validation error", zap.Reflect("subtask", subTaskCfgs))
+	log.L().Info("query validation error", zap.Reflect("subtask", redactedSubTaskCfgs(subTaskCfgs)))
 	var (
 		workerResps  = make([]*pb.GetValidationErrorResponse, 0)
 		workerRespMu sync.Mutex
@@ -3125,7 +3185,7 @@ func (s *Server) OperateValidationError(ctx context.Context, req *pb.OperateVali
 		// nolint:nilerr
 		return resp, nil
 	}
-	log.L().Info("operate validation error", zap.Reflect("subtask", subTaskCfgs))
+	log.L().Info("operate validation error", zap.Reflect("subtask", redactedSubTaskCfgs(subTaskCfgs)))
 	var (
 		workerResps  = make([]*pb.OperateValidationErrorResponse, 0)
 		workerRespMu sync.Mutex
@@ -3410,4 +3470,13 @@ func (s *Server) ListSourceConfigs(ctx context.Context, req *emptypb.Empty) (*pb
 		Result:        true,
 		SourceConfigs: contents,
 	}, nil
+}
+
+// redactedSubTaskCfgs returns copies of the subtask configs of tasks for diagnostics.
+func redactedSubTaskCfgs(cfgs map[string]map[string]config.SubTaskConfig) map[string]map[string]config.SubTaskConfig {
+	result := make(map[string]map[string]config.SubTaskConfig, len(cfgs))
+	for task, sourceCfgs := range cfgs {
+		result[task] = config.RedactedSubTaskConfigs(sourceCfgs)
+	}
+	return result
 }

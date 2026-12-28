@@ -163,11 +163,7 @@ func MarshalRedoLog(r *model.RedoLog, b []byte) (o []byte, err error) {
 
 // MarshalDDLAsRedoLog converts a DDLEvent into RedoLog, and then marshals it.
 func MarshalDDLAsRedoLog(d *model.DDLEvent, b []byte) (o []byte, err error) {
-	log := &model.RedoLog{
-		RedoDDL: model.RedoDDLEvent{DDL: d},
-		Type:    model.RedoLogTypeDDL,
-	}
-	return MarshalRedoLog(log, b)
+	return MarshalRedoLog(d.ToRedoLog(), b)
 }
 
 func decodeVersion(bts []byte) (uint16, []byte) {
@@ -176,7 +172,7 @@ func decodeVersion(bts []byte) (uint16, []byte) {
 }
 
 func redoLogFromV1(rv1 *codecv1.RedoLog) (r *model.RedoLog) {
-	r = &model.RedoLog{Type: (model.RedoLogType)(rv1.Type)}
+	r = &model.RedoLog{Type: model.RedoLogType(rv1.Type)}
 	if rv1.RedoRow != nil && rv1.RedoRow.Row != nil {
 		r.RedoRow.Row = &model.RowChangedEventInRedoLog{
 			StartTs:      rv1.RedoRow.Row.StartTs,

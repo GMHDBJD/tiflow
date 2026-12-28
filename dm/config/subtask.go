@@ -29,7 +29,8 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/google/uuid"
-	extstorage "github.com/pingcap/tidb/br/pkg/storage"
+	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	regexprrouter "github.com/pingcap/tidb/pkg/util/regexpr-router"
@@ -110,6 +111,10 @@ type SubTaskConfig struct {
 
 	Name string `toml:"name" json:"name"`
 	Mode string `toml:"mode" json:"mode"`
+
+	// MetricLabels are propagated to task-scoped metrics. They are opaque to DM.
+	MetricLabels map[string]string `toml:"metric-labels,omitempty" json:"metric-labels,omitempty"`
+
 	//  treat it as hidden configuration
 	IgnoreCheckingItems []string `toml:"ignore-checking-items" json:"ignore-checking-items"`
 	// it represents a MySQL/MariaDB instance or a replica group
@@ -177,9 +182,9 @@ type SubTaskConfig struct {
 	} `yaml:"experimental" toml:"experimental" json:"experimental"`
 
 	// members below are injected by dataflow engine
-	ExtStorage      extstorage.ExternalStorage `toml:"-" json:"-"`
-	MetricsFactory  promutil.Factory           `toml:"-" json:"-"`
-	FrameworkLogger *zap.Logger                `toml:"-" json:"-"`
+	ExtStorage      storeapi.Storage `toml:"-" json:"-"`
+	MetricsFactory  promutil.Factory `toml:"-" json:"-"`
+	FrameworkLogger *zap.Logger      `toml:"-" json:"-"`
 	// members below are injected by dataflow engine
 	// UUID should be unique in one go runtime.
 	// IOTotalBytes is used build TCPConnWithIOCounter and UUID is used to as a
@@ -231,6 +236,22 @@ func (c *SubTaskConfig) String() string {
 		log.L().Error("marshal subtask config to json", zap.String("task", c.Name), log.ShortError(err))
 	}
 	return string(cfg)
+}
+
+// Redacted returns a shallow copy for diagnostics with storage credentials hidden.
+func (c *SubTaskConfig) Redacted() *SubTaskConfig {
+	result := *c
+	result.LoaderConfig.Dir = objstore.RedactURL(c.LoaderConfig.Dir)
+	return &result
+}
+
+// RedactedSubTaskConfigs returns Redacted copies of cfgs for diagnostics.
+func RedactedSubTaskConfigs(cfgs map[string]SubTaskConfig) map[string]SubTaskConfig {
+	result := make(map[string]SubTaskConfig, len(cfgs))
+	for name, cfg := range cfgs {
+		result[name] = *cfg.Redacted()
+	}
+	return result
 }
 
 // Toml returns TOML format representation of config.
@@ -314,6 +335,21 @@ func (c *SubTaskConfig) Adjust(verifyDecryptPassword bool) error {
 		return terror.ErrConfigStrictOptimisticShardMode.Generate()
 	}
 
+	isImportInto := strings.EqualFold(string(c.LoaderConfig.ImportMode), string(LoadModeImportInto))
+
+	// import-into mode does not support sharding (multi-source) scenario
+	if (c.ShardMode != "" || c.IsSharding) && isImportInto {
+		return terror.ErrConfigImportIntoShardingNotSupport.Generate()
+	}
+
+	// import-into mode requires shared storage (s3, gcs, azure, etc.)
+	if isImportInto && strings.TrimSpace(c.LoaderConfig.Dir) == "" {
+		return terror.ErrConfigImportIntoRequiresSharedStorage.Generate(objstore.RedactURL(c.LoaderConfig.Dir))
+	}
+	if isImportInto && storage.IsLocalDiskPath(c.LoaderConfig.Dir) {
+		return terror.ErrConfigImportIntoRequiresSharedStorage.Generate(objstore.RedactURL(c.LoaderConfig.Dir))
+	}
+
 	if len(c.ColumnMappingRules) > 0 {
 		return terror.ErrConfigColumnMappingDeprecated.Generate()
 	}
@@ -354,7 +390,7 @@ func (c *SubTaskConfig) Adjust(verifyDecryptPassword bool) error {
 		// check
 		isS3 := storage.IsS3Path(c.LoaderConfig.Dir)
 		if isS3 && c.ImportMode == LoadModeLoader {
-			return terror.ErrConfigLoaderS3NotSupport.Generate(c.LoaderConfig.Dir)
+			return terror.ErrConfigLoaderS3NotSupport.Generate(objstore.RedactURL(c.LoaderConfig.Dir))
 		}
 		// add suffix
 		var dirSuffix string
@@ -367,7 +403,7 @@ func (c *SubTaskConfig) Adjust(verifyDecryptPassword bool) error {
 		}
 		newDir, err := storage.AdjustPath(c.LoaderConfig.Dir, dirSuffix)
 		if err != nil {
-			return terror.ErrConfigLoaderDirInvalid.Delegate(err, c.LoaderConfig.Dir)
+			return terror.ErrConfigLoaderDirInvalid.Delegate(err, objstore.RedactURL(c.LoaderConfig.Dir))
 		}
 		c.LoaderConfig.Dir = newDir
 	}
@@ -398,6 +434,9 @@ func (c *SubTaskConfig) Adjust(verifyDecryptPassword bool) error {
 		return terror.ErrConfigInvalidSafeModeDuration.Generate(c.SyncerConfig.SafeModeDuration, err)
 	} else if c.SyncerConfig.SafeMode && duration == 0 {
 		return terror.ErrConfigConfictSafeModeDurationAndSafeMode.Generate()
+	}
+	if err := CheckForeignKeyChecksSyncerOptions(c.To.Session, c.SyncerConfig); err != nil {
+		return err
 	}
 
 	c.From.AdjustWithTimeZone(c.Timezone)

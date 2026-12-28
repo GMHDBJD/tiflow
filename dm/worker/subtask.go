@@ -91,10 +91,10 @@ type SubTask struct {
 	sync.RWMutex
 	// ctx is used for the whole subtask. It will be created only when we new a subtask.
 	ctx    context.Context
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 	// currCtx is used for one loop. It will be created each time we use st.run/st.Resume
 	currCtx    context.Context
-	currCancel context.CancelFunc
+	currCancel context.CancelCauseFunc
 
 	units    []unit.Unit // units do job one by one
 	currUnit unit.Unit
@@ -106,7 +106,8 @@ type SubTask struct {
 
 	etcdClient *clientv3.Client
 
-	workerName string
+	workerName             string
+	metricLabelsRegistered bool
 
 	validator *syncer.DataValidator
 }
@@ -122,16 +123,18 @@ func NewRealSubTask(cfg *config.SubTaskConfig, etcdClient *clientv3.Client, work
 
 // NewSubTaskWithStage creates a new SubTask with stage.
 func NewSubTaskWithStage(cfg *config.SubTaskConfig, stage pb.Stage, etcdClient *clientv3.Client, workerName string) *SubTask {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 	st := SubTask{
-		cfg:        cfg,
-		stage:      stage,
-		l:          log.With(zap.String("subtask", cfg.Name)),
-		ctx:        ctx,
-		cancel:     cancel,
-		etcdClient: etcdClient,
-		workerName: workerName,
+		cfg:                    cfg,
+		stage:                  stage,
+		l:                      log.With(zap.String("subtask", cfg.Name)),
+		ctx:                    ctx,
+		cancel:                 cancel,
+		etcdClient:             etcdClient,
+		workerName:             workerName,
+		metricLabelsRegistered: len(cfg.MetricLabels) > 0,
 	}
+	registerTaskMetricLabels(cfg.Name, cfg.MetricLabels)
 	updateTaskMetric(st.cfg.Name, st.cfg.SourceID, st.stage, st.workerName)
 	return &st
 }
@@ -205,6 +208,7 @@ func (st *SubTask) Run(expectStage pb.Stage, expectValidatorStage pb.Stage, rela
 			zap.Stringer("expected stage", expectStage))
 		return
 	}
+	st.registerMetricLabels()
 
 	if err := st.initUnits(relay); err != nil {
 		st.l.Error("fail to initialize subtask", log.ShortError(err))
@@ -224,7 +228,7 @@ func (st *SubTask) Run(expectStage pb.Stage, expectValidatorStage pb.Stage, rela
 
 func (st *SubTask) run() {
 	st.setStageAndResult(pb.Stage_Running, nil) // clear previous result
-	ctx, cancel := context.WithCancel(st.ctx)
+	ctx, cancel := context.WithCancelCause(st.ctx)
 	st.setCurrCtx(ctx, cancel)
 	err := st.unitTransWaitCondition(ctx)
 	if err != nil {
@@ -280,21 +284,27 @@ func (st *SubTask) StopValidator() {
 	st.Unlock()
 }
 
-func (st *SubTask) setCurrCtx(ctx context.Context, cancel context.CancelFunc) {
+func (st *SubTask) setCurrCtx(ctx context.Context, cancel context.CancelCauseFunc) {
 	st.Lock()
 	// call previous cancel func for safety
 	if st.currCancel != nil {
-		st.currCancel()
+		st.currCancel(context.Canceled)
 	}
 	st.currCtx = ctx
 	st.currCancel = cancel
 	st.Unlock()
 }
 
-func (st *SubTask) callCurrCancel() {
+func (st *SubTask) callCurrCancelWithCause(cause error) {
 	st.RLock()
-	st.currCancel()
+	if st.currCancel != nil {
+		st.currCancel(cause)
+	}
 	st.RUnlock()
+}
+
+func (st *SubTask) callCurrCancel() {
+	st.callCurrCancelWithCause(context.Canceled)
 }
 
 // fetchResultAndUpdateStage fetches process result, call Pause of current unit if needed and updates the stage of subtask.
@@ -387,9 +397,12 @@ func (st *SubTask) PrevUnit() unit.Unit {
 	return st.prevUnit
 }
 
-// closeUnits closes all un-closed units (current unit and all the subsequent units).
-func (st *SubTask) closeUnits() {
-	st.cancel()
+// closeUnitsWithCause closes all un-closed units (current unit and all the subsequent units).
+func (st *SubTask) closeUnitsWithCause(cause error) {
+	if cause == nil {
+		cause = context.Canceled
+	}
+	st.cancel(cause)
 	st.resultWg.Wait()
 
 	var (
@@ -415,13 +428,19 @@ func (st *SubTask) closeUnits() {
 	}
 }
 
-func (st *SubTask) killCurrentUnit() {
-	if st.CurrUnit() != nil {
-		ut := st.CurrUnit().Type()
-		st.l.Info("kill unit", zap.String("task", st.cfg.Name), zap.Stringer("unit", ut))
-		st.CurrUnit().Kill()
-		st.l.Info("kill unit done", zap.String("task", st.cfg.Name), zap.Stringer("unit", ut))
+func (st *SubTask) killCurrentUnitWithCause(cause error) {
+	cu := st.CurrUnit()
+	if cu == nil {
+		return
 	}
+	ut := cu.Type()
+	st.l.Info("kill unit", zap.String("task", st.cfg.Name), zap.Stringer("unit", ut))
+	if killer, ok := cu.(unitKillerWithCause); ok {
+		killer.KillWithCause(cause)
+	} else {
+		cu.Kill()
+	}
+	st.l.Info("kill unit done", zap.String("task", st.cfg.Name), zap.Stringer("unit", ut))
 }
 
 // getNextUnit gets the next process unit from st.units
@@ -547,12 +566,18 @@ func (st *SubTask) Result() *pb.ProcessResult {
 
 // Close stops the sub task.
 func (st *SubTask) Close() {
+	st.closeWithCause(context.Canceled)
+}
+
+// closeWithCause stops the sub task with a cancel cause.
+func (st *SubTask) closeWithCause(cause error) {
 	st.l.Info("closing")
+	st.unregisterMetricLabels()
 	if !st.setStageIfNotIn([]pb.Stage{pb.Stage_Stopped, pb.Stage_Stopping, pb.Stage_Finished}, pb.Stage_Stopping) {
 		st.l.Info("subTask is already closed, no need to close")
 		return
 	}
-	st.closeUnits() // close all un-closed units
+	st.closeUnitsWithCause(cause) // close all un-closed units
 	updateTaskMetric(st.cfg.Name, st.cfg.SourceID, pb.Stage_Stopped, st.workerName)
 
 	// we can start/stop validator independent of task, so we don't set st.validator = nil inside
@@ -562,19 +587,58 @@ func (st *SubTask) Close() {
 
 // Kill kill running unit and stop the sub task.
 func (st *SubTask) Kill() {
+	st.killWithCause(context.Canceled)
+}
+
+type unitKillerWithCause interface {
+	KillWithCause(cause error)
+}
+
+// killWithCause kill running unit and stop the sub task with a cancel cause.
+func (st *SubTask) killWithCause(cause error) {
 	st.l.Info("killing")
+	st.unregisterMetricLabels()
 	if !st.setStageIfNotIn([]pb.Stage{pb.Stage_Stopped, pb.Stage_Stopping, pb.Stage_Finished}, pb.Stage_Stopping) {
 		st.l.Info("subTask is already closed, no need to close")
 		return
 	}
-	st.killCurrentUnit()
-	st.closeUnits() // close all un-closed units
+	if cause == nil {
+		cause = context.Canceled
+	}
+	// Kill should be ungraceful: kill the running unit first, then cancel the subtask context.
+	st.killCurrentUnitWithCause(cause)
+	st.closeUnitsWithCause(cause) // close all un-closed units
 
 	cfg := st.getCfg()
 	updateTaskMetric(cfg.Name, cfg.SourceID, pb.Stage_Stopped, st.workerName)
 
 	st.StopValidator()
 	st.validator = nil
+}
+
+func (st *SubTask) unregisterMetricLabels() {
+	st.Lock()
+	if !st.metricLabelsRegistered {
+		st.Unlock()
+		return
+	}
+	st.metricLabelsRegistered = false
+	task := st.cfg.Name
+	st.Unlock()
+	unregisterTaskMetricLabels(task)
+}
+
+func (st *SubTask) registerMetricLabels() {
+	st.Lock()
+	if st.metricLabelsRegistered || len(st.cfg.MetricLabels) == 0 {
+		st.Unlock()
+		return
+	}
+	st.metricLabelsRegistered = true
+	task := st.cfg.Name
+	labels := st.cfg.MetricLabels
+	st.Unlock()
+	registerTaskMetricLabels(task, labels)
 }
 
 // Pause pauses a running subtask or a subtask paused by error.
@@ -609,7 +673,7 @@ func (st *SubTask) Resume(relay relay.Process) error {
 		return terror.ErrWorkerNotPausedStage.Generate(st.Stage().String())
 	}
 
-	ctx, cancel := context.WithCancel(st.ctx)
+	ctx, cancel := context.WithCancelCause(st.ctx)
 	st.setCurrCtx(ctx, cancel)
 	// NOTE: this may block if user resume a task
 	err := st.unitTransWaitCondition(ctx)
@@ -641,7 +705,6 @@ func (st *SubTask) Update(ctx context.Context, cfg *config.SubTaskConfig) error 
 	if !st.stageCAS(pb.Stage_Paused, pb.Stage_Paused) { // only test for Paused
 		return terror.ErrWorkerUpdateTaskStage.Generate(st.Stage().String())
 	}
-
 	for _, u := range st.units {
 		err := u.Update(ctx, cfg)
 		if err != nil {
@@ -840,7 +903,22 @@ func (st *SubTask) getCfg() *config.SubTaskConfig {
 
 func (st *SubTask) SetCfg(subTaskConfig config.SubTaskConfig) {
 	st.Lock()
+	oldTask := st.cfg.Name
+	oldLabelsRegistered := st.metricLabelsRegistered
+	newLabelsRegistered := len(subTaskConfig.MetricLabels) > 0
+	switch {
+	case oldLabelsRegistered && newLabelsRegistered && oldTask == subTaskConfig.Name:
+		replaceTaskMetricLabels(subTaskConfig.Name, subTaskConfig.MetricLabels)
+	case oldLabelsRegistered:
+		unregisterTaskMetricLabels(oldTask)
+		if newLabelsRegistered {
+			registerTaskMetricLabels(subTaskConfig.Name, subTaskConfig.MetricLabels)
+		}
+	case newLabelsRegistered:
+		registerTaskMetricLabels(subTaskConfig.Name, subTaskConfig.MetricLabels)
+	}
 	st.cfg = &subTaskConfig
+	st.metricLabelsRegistered = newLabelsRegistered
 	st.Unlock()
 }
 

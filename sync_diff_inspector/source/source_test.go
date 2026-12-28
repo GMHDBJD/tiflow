@@ -21,11 +21,14 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
 	filter "github.com/pingcap/tidb/pkg/util/table-filter"
@@ -137,7 +140,10 @@ func TestTiDBSource(t *testing.T) {
 	tableDiffs := prepareTiDBTables(t, tableCases)
 
 	mock.ExpectQuery("SHOW DATABASES").WillReturnRows(sqlmock.NewRows([]string{"Database"}).AddRow("mysql").AddRow("source_test"))
-	mock.ExpectQuery("SHOW FULL TABLES*").WillReturnRows(sqlmock.NewRows([]string{"Table", "type"}).AddRow("test1", "base").AddRow("test2", "base"))
+	mock.ExpectQuery("SHOW FULL TABLES*").WillReturnRows(
+		sqlmock.NewRows([]string{"Table", "type", "Auto_partition", "Table_group"}).
+			AddRow("test1", "base", "NO", "single_tg").
+			AddRow("test2", "base", "NO", "single_tg"))
 	mock.ExpectQuery("SELECT version()*").WillReturnRows(sqlmock.NewRows([]string{"version()"}).AddRow("5.7.25-TiDB-v4.0.12"))
 
 	f, err := filter.Parse([]string{"source_test.*"})
@@ -260,10 +266,6 @@ func TestTiDBSource(t *testing.T) {
 
 	rowIter.Close()
 
-	analyze := tidb.GetTableAnalyzer()
-	chunkIter, err := analyze.AnalyzeSplitter(ctx, tableDiffs[0], tableCase.rangeInfo)
-	require.NoError(t, err)
-	chunkIter.Close()
 	tidb.Close()
 }
 
@@ -275,15 +277,11 @@ func TestFallbackToRandomIfRangeIsSet(t *testing.T) {
 	defer conn.Close()
 
 	mock.ExpectQuery("SHOW DATABASES").WillReturnRows(sqlmock.NewRows([]string{"Database"}).AddRow("mysql").AddRow("source_test"))
-	mock.ExpectQuery("SHOW FULL TABLES*").WillReturnRows(sqlmock.NewRows([]string{"Table", "type"}).AddRow("test1", "base"))
-	statsRows := sqlmock.NewRows([]string{"Db_name", "Table_name", "Column_name", "Is_index", "Bucket_id", "Count", "Repeats", "Lower_Bound", "Upper_Bound"})
-	for i := 0; i < 5; i++ {
-		statsRows.AddRow("source_test", "test1", "PRIMARY", 1, (i+1)*64, (i+1)*64, 1,
-			fmt.Sprintf("(%d, %d)", i*64, i*12), fmt.Sprintf("(%d, %d)", (i+1)*64-1, (i+1)*12-1))
-	}
+	mock.ExpectQuery("SHOW FULL TABLES*").WillReturnRows(
+		sqlmock.NewRows([]string{"Table", "type", "Auto_partition", "Table_group"}).
+			AddRow("test1", "base", "NO", "single_tg"))
 	mock.ExpectQuery("SELECT version()*").WillReturnRows(sqlmock.NewRows([]string{"version()"}).AddRow("5.7.25-TiDB-v4.0.12"))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT COUNT(1) cnt")).WillReturnRows(sqlmock.NewRows([]string{"cnt"}).AddRow(100))
-
 	f, err := filter.Parse([]string{"source_test.*"})
 	require.NoError(t, err)
 
@@ -366,7 +364,10 @@ func TestMysqlShardSources(t *testing.T) {
 	cs := make([]*config.DataSource, 4)
 	for i := range dbs {
 		mock.ExpectQuery("SHOW DATABASES").WillReturnRows(sqlmock.NewRows([]string{"Database"}).AddRow("mysql").AddRow("source_test"))
-		mock.ExpectQuery("SHOW FULL TABLES*").WillReturnRows(sqlmock.NewRows([]string{"Table", "type"}).AddRow("test1", "base").AddRow("test2", "base"))
+		mock.ExpectQuery("SHOW FULL TABLES*").WillReturnRows(
+			sqlmock.NewRows([]string{"Table", "type", "Auto_partition", "Table_group"}).
+				AddRow("test1", "base", "NO", "single_tg").
+				AddRow("test2", "base", "NO", "single_tg"))
 		cs[i] = &config.DataSource{Conn: conn}
 	}
 
@@ -491,9 +492,11 @@ func TestMySQLRouter(t *testing.T) {
 
 	databasesRows := sqlmock.NewRows([]string{"Database"}).AddRow("source_test").AddRow("source_test_t")
 	mock.ExpectQuery("SHOW DATABASES").WillReturnRows(databasesRows)
-	tablesRows := sqlmock.NewRows([]string{"Tables_in_test", "Table_type"}).AddRow("test2", "BASE TABLE")
+	tablesRows := sqlmock.NewRows([]string{"Tables_in_test", "Table_type", "Auto_partition", "Table_group"}).
+		AddRow("test2", "BASE TABLE", "NO", "single_tg")
 	mock.ExpectQuery("SHOW FULL TABLES IN.*").WillReturnRows(tablesRows)
-	tablesRows = sqlmock.NewRows([]string{"Tables_in_test", "Table_type"}).AddRow("test_t", "BASE TABLE")
+	tablesRows = sqlmock.NewRows([]string{"Tables_in_test", "Table_type", "Auto_partition", "Table_group"}).
+		AddRow("test_t", "BASE TABLE", "NO", "single_tg")
 	mock.ExpectQuery("SHOW FULL TABLES IN.*").WillReturnRows(tablesRows)
 
 	f, err := filter.Parse([]string{"*.*"})
@@ -598,9 +601,11 @@ func TestTiDBRouter(t *testing.T) {
 
 	databasesRows := sqlmock.NewRows([]string{"Database"}).AddRow("source_test_t").AddRow("source_test")
 	mock.ExpectQuery("SHOW DATABASES").WillReturnRows(databasesRows)
-	tablesRows := sqlmock.NewRows([]string{"Tables_in_test", "Table_type"}).AddRow("test_t", "BASE TABLE")
+	tablesRows := sqlmock.NewRows([]string{"Tables_in_test", "Table_type", "Auto_partition", "Table_group"}).
+		AddRow("test_t", "BASE TABLE", "NO", "single_tg")
 	mock.ExpectQuery("SHOW FULL TABLES IN.*").WillReturnRows(tablesRows)
-	tablesRows = sqlmock.NewRows([]string{"Tables_in_test", "Table_type"}).AddRow("test2", "BASE TABLE")
+	tablesRows = sqlmock.NewRows([]string{"Tables_in_test", "Table_type", "Auto_partition", "Table_group"}).
+		AddRow("test2", "BASE TABLE", "NO", "single_tg")
 	mock.ExpectQuery("SHOW FULL TABLES IN.*").WillReturnRows(tablesRows)
 	mock.ExpectQuery("SELECT version()*").WillReturnRows(sqlmock.NewRows([]string{"version()"}).AddRow("5.7.25-TiDB-v4.0.12"))
 
@@ -628,7 +633,7 @@ func prepareTiDBTables(t *testing.T, tableCases []*tableCaseType) []*common.Tabl
 			Info:   tableInfo,
 		})
 
-		chunkRange := chunk.NewChunkRange()
+		chunkRange := chunk.NewChunkRange(nil)
 		for i, column := range tableCase.rangeColumns {
 			chunkRange.Update(column, tableCase.rangeLeft[i], tableCase.rangeRight[i], true, true)
 		}
@@ -857,6 +862,7 @@ func TestInitTables(t *testing.T) {
 	cfg := config.NewConfig()
 	// Test case 1: test2.t2 will parse after filter.
 	require.NoError(t, cfg.Parse([]string{"--config", "../config/config.toml"}))
+	cfg.Task.OutputDir = t.TempDir()
 	require.NoError(t, cfg.Init())
 
 	conn, mock, err := sqlmock.New()
@@ -867,12 +873,14 @@ func TestInitTables(t *testing.T) {
 
 	rows := sqlmock.NewRows([]string{"Database"}).AddRow("mysql").AddRow("test2")
 	mock.ExpectQuery("SHOW DATABASES").WillReturnRows(rows)
-	rows = sqlmock.NewRows([]string{"col1", "col2"}).AddRow("t1", "t1").AddRow("t2", "t2")
+	rows = sqlmock.NewRows([]string{"col1", "col2", "Auto_partition", "Table_group"}).
+		AddRow("t1", "BASE TABLE", "NO", "single_tg").
+		AddRow("t2", "BASE TABLE", "NO", "single_tg")
 	mock.ExpectQuery("SHOW FULL TABLES*").WillReturnRows(rows)
 	rows = sqlmock.NewRows([]string{"col1", "col2"}).AddRow("t2", "CREATE TABLE `t2` (\n\t\t\t`id` int(11) DEFAULT NULL,\n\t\t  \t`name` varchar(24) DEFAULT NULL\n\t\t\t) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_bin")
-	mock.ExpectQuery("SHOW CREATE TABLE *").WillReturnRows(rows)
+	mock.ExpectQuery("SHOW CREATE TABLE.*").WillReturnRows(rows)
 	rows = sqlmock.NewRows([]string{"col1", "col2"}).AddRow("", "")
-	mock.ExpectQuery("SHOW VARIABLES LIKE*").WillReturnRows(rows)
+	mock.ExpectQuery("SHOW VARIABLES LIKE.*").WillReturnRows(rows)
 
 	tablesToBeCheck, err := initTables(ctx, cfg)
 	require.NoError(t, err)
@@ -888,20 +896,122 @@ func TestInitTables(t *testing.T) {
 	// Test case 2: init failed due to conflict table config point to one table.
 	cfg = config.NewConfig()
 	require.NoError(t, cfg.Parse([]string{"--config", "../config/config_conflict.toml"}))
+	cfg.Task.OutputDir = t.TempDir()
 	require.NoError(t, cfg.Init())
 	cfg.Task.TargetInstance.Conn = conn
 
 	rows = sqlmock.NewRows([]string{"Database"}).AddRow("mysql").AddRow("test2")
 	mock.ExpectQuery("SHOW DATABASES").WillReturnRows(rows)
-	rows = sqlmock.NewRows([]string{"col1", "col2"}).AddRow("t1", "t1").AddRow("t2", "t2")
+	rows = sqlmock.NewRows([]string{"col1", "col2", "Auto_partition", "Table_group"}).
+		AddRow("t1", "BASE TABLE", "NO", "single_tg").
+		AddRow("t2", "BASE TABLE", "NO", "single_tg")
 	mock.ExpectQuery("SHOW FULL TABLES*").WillReturnRows(rows)
 	rows = sqlmock.NewRows([]string{"col1", "col2"}).AddRow("t2", "CREATE TABLE `t2` (\n\t\t\t`id` int(11) DEFAULT NULL,\n\t\t  \t`name` varchar(24) DEFAULT NULL\n\t\t\t) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_bin")
-	mock.ExpectQuery("SHOW CREATE TABLE *").WillReturnRows(rows)
+	mock.ExpectQuery("SHOW CREATE TABLE.*").WillReturnRows(rows)
 	rows = sqlmock.NewRows([]string{"col1", "col2"}).AddRow("", "")
-	mock.ExpectQuery("SHOW VARIABLES LIKE*").WillReturnRows(rows)
+	mock.ExpectQuery("SHOW VARIABLES LIKE.*").WillReturnRows(rows)
 
 	_, err = initTables(ctx, cfg)
 	require.Contains(t, err.Error(), "different config matched to same target table")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestQueryAutoSnapshotPosition(t *testing.T) {
+	testCases := []struct {
+		name       string
+		changefeed string
+		query      string
+		args       []driver.Value
+	}{
+		{
+			name:  "without changefeed filter",
+			query: regexp.QuoteMeta(getSyncPointQuery),
+		},
+		{
+			name:       "with changefeed filter",
+			changefeed: "ks2/random-cdc-000002-ks2",
+			query:      regexp.QuoteMeta(getSyncPointByChangefeedQuery),
+			args:       []driver.Value{"ks2/random-cdc-000002-ks2"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer conn.Close()
+
+			rows := sqlmock.NewRows([]string{"primary_ts", "secondary_ts"}).AddRow("466946054006767616", "466946054033768448")
+			expectation := mock.ExpectQuery(tc.query)
+			if len(tc.args) > 0 {
+				expectation.WithArgs(tc.args...)
+			}
+			expectation.WillReturnRows(rows)
+
+			primaryTs, secondaryTs, err := queryAutoSnapshotPosition(conn, tc.changefeed)
+			require.NoError(t, err)
+			require.Equal(t, "466946054006767616", primaryTs)
+			require.Equal(t, "466946054033768448", secondaryTs)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestQueryAutoSnapshotPositionNoChangefeedRow(t *testing.T) {
+	conn, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer conn.Close()
+
+	changefeed := "ks2/random-cdc-000002-ks2"
+	mock.ExpectQuery(regexp.QuoteMeta(getSyncPointByChangefeedQuery)).
+		WithArgs(changefeed).
+		WillReturnRows(sqlmock.NewRows([]string{"primary_ts", "secondary_ts"}))
+
+	_, _, err = queryAutoSnapshotPosition(conn, changefeed)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "fetching auto-position tidb_snapshot failed: no syncpoint found for changefeed ks2/random-cdc-000002-ks2")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestInitTablesWithExtraShowFullTablesColumns(t *testing.T) {
+	ctx := context.Background()
+
+	conn, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer conn.Close()
+
+	cfg := config.NewConfig()
+	cfg.Task.TargetInstance = &config.DataSource{Conn: conn}
+	cfg.Task.CheckTables = []string{"test2.t2"}
+	cfg.Task.TargetCheckTables, err = filter.Parse(cfg.Task.CheckTables)
+	require.NoError(t, err)
+	cfg.Task.TargetTableConfigs = []*config.TableConfig{
+		{
+			TargetTables: []string{"test2.t2"},
+			Range:        "age > 10 AND age < 20",
+		},
+	}
+
+	rows := sqlmock.NewRows([]string{"Database"}).AddRow("mysql").AddRow("test2")
+	mock.ExpectQuery("SHOW DATABASES").WillReturnRows(rows)
+	rows = sqlmock.NewRows([]string{"Tables_in_test2", "Table_type", "Auto_partition", "Table_group"}).
+		AddRow("t1", "BASE TABLE", "NO", "single_tg").
+		AddRow("t2", "BASE TABLE", "NO", "single_tg")
+	mock.ExpectQuery("SHOW FULL TABLES*").WillReturnRows(rows)
+	rows = sqlmock.NewRows([]string{"version()"}).AddRow("5.7.25")
+	mock.ExpectQuery("SELECT version()*").WillReturnRows(rows)
+	rows = sqlmock.NewRows([]string{"Table", "Create Table"}).
+		AddRow("t2", "CREATE TABLE `t2` (\n\t`id` int(11) DEFAULT NULL,\n\t`name` varchar(24) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_bin")
+	mock.ExpectQuery("SHOW CREATE TABLE.*").WillReturnRows(rows)
+	rows = sqlmock.NewRows([]string{"col1", "col2"}).AddRow("", "")
+	mock.ExpectQuery("SHOW VARIABLES LIKE.*").WillReturnRows(rows)
+
+	tablesToBeCheck, err := initTables(ctx, cfg)
+	require.NoError(t, err)
+	require.Len(t, tablesToBeCheck, 1)
+	require.Equal(t, "test2", tablesToBeCheck[0].Schema)
+	require.Equal(t, "t2", tablesToBeCheck[0].Table)
+	require.Equal(t, "age > 10 AND age < 20", tablesToBeCheck[0].Range)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -941,4 +1051,173 @@ func TestCheckTableMatched(t *testing.T) {
 	require.Equal(t, 0, tables[0].TableLack)
 	require.Equal(t, 1, tables[1].TableLack)
 	require.Equal(t, -1, tables[2].TableLack)
+}
+
+func TestTiDBTableAnalyzer(t *testing.T) {
+	ctx := context.Background()
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE DATABASE source_test")
+	tk.MustExec("USE source_test")
+	tk.MustExec("CREATE TABLE test (a INT, b VARCHAR(10), PRIMARY KEY (a, b))")
+	tk.MustExec(buildSourceInsertSQL("test", 320))
+	tk.MustExec("ANALYZE TABLE test WITH 5 BUCKETS, 0 TOPN")
+
+	tbl, err := dom.InfoSchema().TableByName(
+		ctx,
+		ast.NewCIStr("source_test"),
+		ast.NewCIStr("test"),
+	)
+	require.NoError(t, err)
+
+	db := testkit.CreateMockDB(tk)
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+	tableDiff := &common.TableDiff{
+		Schema:    "source_test",
+		Table:     "test",
+		Info:      tbl.Meta(),
+		ChunkSize: 64,
+	}
+	analyzer := &TiDBTableAnalyzer{
+		dbConn:            db,
+		bucketSpliterPool: utils.NewWorkerPool(1, "bucket-analyzer"),
+	}
+
+	iter, err := analyzer.AnalyzeSplitter(ctx, tableDiff, nil)
+	require.NoError(t, err)
+	require.IsType(t, &splitter.BucketIterator{}, iter)
+	bucketIter := iter.(*splitter.BucketIterator)
+	chunks := requireChunksCoverTable(t, ctx, db, "source_test.test", iter, 320)
+	require.GreaterOrEqual(t, len(chunks), 3)
+	indexID := bucketIter.GetIndexID()
+	iter.Close()
+
+	checkpointChunk := chunks[2]
+	resumedIter, err := analyzer.AnalyzeSplitter(ctx, tableDiff, &splitter.RangeInfo{
+		ChunkRange: checkpointChunk,
+		IndexID:    indexID,
+	})
+	require.NoError(t, err)
+	require.IsType(t, &splitter.BucketIterator{}, resumedIter)
+	defer resumedIter.Close()
+
+	nextChunk, err := resumedIter.Next()
+	require.NoError(t, err)
+	require.NotNil(t, nextChunk)
+	for i, bound := range nextChunk.Bounds {
+		require.Equal(t, checkpointChunk.Bounds[i].Upper, bound.Lower)
+	}
+}
+
+func TestTiDBTableAnalyzerForPartitionTable(t *testing.T) {
+	testCases := []struct {
+		pruneMode        string
+		expectedIterator splitter.ChunkIterator
+	}{
+		{pruneMode: "dynamic", expectedIterator: &splitter.BucketIterator{}},
+		// Static pruning has no table-level global statistics, so the analyzer falls back to random splitting.
+		{pruneMode: "static", expectedIterator: &splitter.RandomIterator{}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.pruneMode, func(t *testing.T) {
+			ctx := context.Background()
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("SET @@tidb_partition_prune_mode = '" + testCase.pruneMode + "'")
+			tk.MustExec("SET @@tidb_analyze_version = 2")
+			tk.MustExec("CREATE DATABASE partition_source_test")
+			tk.MustExec("USE partition_source_test")
+			tk.MustExec(`CREATE TABLE test (a INT, b VARCHAR(10), PRIMARY KEY (a, b))
+				PARTITION BY RANGE (a) (
+					PARTITION p0 VALUES LESS THAN (160),
+					PARTITION p1 VALUES LESS THAN MAXVALUE
+				)`)
+			tk.MustExec(buildSourceInsertSQL("test", 320))
+			tk.MustExec("ANALYZE TABLE test WITH 5 BUCKETS, 0 TOPN")
+
+			tbl, err := dom.InfoSchema().TableByName(
+				ctx,
+				ast.NewCIStr("partition_source_test"),
+				ast.NewCIStr("test"),
+			)
+			require.NoError(t, err)
+
+			db := testkit.CreateMockDB(tk)
+			t.Cleanup(func() {
+				require.NoError(t, db.Close())
+			})
+			tableDiff := &common.TableDiff{
+				Schema:    "partition_source_test",
+				Table:     "test",
+				Info:      tbl.Meta(),
+				Range:     "TRUE",
+				ChunkSize: 64,
+			}
+			analyzer := &TiDBTableAnalyzer{
+				dbConn:            db,
+				bucketSpliterPool: utils.NewWorkerPool(1, "partition-analyzer"),
+			}
+
+			iter, err := analyzer.AnalyzeSplitter(ctx, tableDiff, nil)
+			require.NoError(t, err)
+			require.IsType(t, testCase.expectedIterator, iter)
+			requireChunksCoverTable(t, ctx, db, "partition_source_test.test", iter, 320)
+			iter.Close()
+		})
+	}
+}
+
+type sourceTestRow struct {
+	a int
+	b string
+}
+
+func requireChunksCoverTable(
+	t *testing.T,
+	ctx context.Context,
+	db *sql.DB,
+	qualifiedTable string,
+	iter splitter.ChunkIterator,
+	expectedRows int,
+) []*chunk.Range {
+	t.Helper()
+
+	seen := make(map[sourceTestRow]struct{}, expectedRows)
+	chunks := make([]*chunk.Range, 0)
+	for {
+		chunkRange, err := iter.Next()
+		require.NoError(t, err)
+		if chunkRange == nil {
+			break
+		}
+		chunks = append(chunks, chunkRange)
+
+		where, args := chunkRange.ToString("")
+		rows, err := db.QueryContext(ctx, "SELECT a, b FROM "+qualifiedTable+" WHERE "+where, args...)
+		require.NoError(t, err)
+		for rows.Next() {
+			var row sourceTestRow
+			require.NoError(t, rows.Scan(&row.a, &row.b))
+			_, exists := seen[row]
+			require.False(t, exists, "row (%d, %s) is covered by multiple chunks", row.a, row.b)
+			seen[row] = struct{}{}
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+	}
+
+	require.NotEmpty(t, chunks)
+	require.Len(t, seen, expectedRows)
+	return chunks
+}
+
+func buildSourceInsertSQL(table string, rowCount int) string {
+	values := make([]string, 0, rowCount)
+	for i := range rowCount {
+		values = append(values, fmt.Sprintf("(%d, '%d')", i, i%60))
+	}
+	return fmt.Sprintf("INSERT INTO %s VALUES %s", table, strings.Join(values, ","))
 }
